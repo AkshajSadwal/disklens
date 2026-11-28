@@ -52,7 +52,20 @@ server/.env
 
 
 MIGRATE_FROM_CURRENT.md
-TEST_REPORT.md
 # Native installer outputs / local release staging
 installers/windows/Output/
 release/
+
+# SQLite files and database exports
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.sqlite-shm
+*.sqlite-wal
+*.dump
+*.dump.gz
+*.sql.gz
+*.backup
+*.bak

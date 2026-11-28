@@ -119,19 +119,13 @@ The root `.env.example` and `server/.env.example` contain empty optional AI key 
 - Directory symlinks are not followed. The collector does not elevate privileges to bypass access controls.
 - Delete operations are separate from scanning. The existing confirmation UI remains required; recycle/trash is preferred, and permanent deletion must be explicitly selected. Filesystem roots and common OS directories are protected. File deletions are refused when size or modification time changed since indexing. Confirmed cleanup outcomes are recorded in a local action history. An OS trash utility is required for trash-based deletion on Linux.
 - Runtime bootstrap and source installers are provided, not signed native packages. This ZIP does not contain a Windows MSI/EXE installer, Linux DEB/RPM/AppImage, or signed/notarized macOS DMG. Those require native build and signing environments.
-- The Windows 11 / Node.js 24.18.0 baseline run on November 11 passed all 67 existing tests. A follow-up patch adds bounded wide-tree coverage and fixes issues exposed by the first cross-platform GitHub Actions matrix run; that corrected matrix must pass before release. The Windows Recycle Bin move was smoke-tested with a temporary file. Native macOS/Linux installers, credential stores, and Trash integrations still require target-desktop verification. See `TEST_REPORT.md` and `docs/CI_MATRIX_FINDINGS.md` for exact evidence and remaining checks.
-
+- Run backend tests with `npm test` from `server/`; the CI workflow runs them on Windows, Linux, and macOS. TEST_REPORT.md records checks from an earlier source update and does not validate this cleanup candidate. Native installers and OS integrations still require target-platform verification; see docs/RELEASE_SMOKE_TEST.md.
 ## Documentation
 
-- `docs/ROADMAP.md` — portfolio roadmap and phase exit criteria.
-- `docs/CODING_AGENT_PROMPT.md` — implementation prompt with strict token, cost, and test budgets.
-- `docs/PHASE_1_STATUS.md` — scan/index reliability work completed and manual checks remaining.
-- `docs/PRIVACY_AND_RECOVERY.md` — local data, hosted AI, threat model, backup/restore, and troubleshooting.
-- `docs/RELEASE_SMOKE_TEST.md` — bounded release checks and native OS validation checklist.
-- `TEST_REPORT.md` — automated checks and native-platform verification still required.
-- `MIGRATE_FROM_CURRENT.md` — safe upgrade steps for an existing working copy.
-
-
+- docs/ROADMAP.md — project roadmap and phase exit criteria.
+- docs/PRIVACY_AND_RECOVERY.md — local data, hosted AI, threat model, and backup/recovery guidance.
+- docs/RELEASE_SMOKE_TEST.md — release checks and native-platform verification checklist.
+- TEST_REPORT.md — historical checks from an earlier source update.
 ## Check which database DiskLens is using
 
 From the `server` directory, set `DISKLENS_DB_PATH` to the database you want to inspect and run:
