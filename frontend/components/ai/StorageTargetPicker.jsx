@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import { API } from "../../lib/api";
+import { API, fetchLocalApi } from "../../lib/api";
 import { formatBytes } from "../../lib/formatters";
 import Icon from "../common/Icon";
 
@@ -17,7 +17,7 @@ export default function StorageTargetPicker({ targetType, onSelect, onClose }) {
     let cancelled = false;
     async function loadRoots() {
       try {
-        const response = await fetch(`${API}/api/roots`);
+        const response = await fetchLocalApi(`${API}/api/roots`);
         const data = await response.json().catch(() => []);
         if (!response.ok) throw new Error(data?.error || `HTTP ${response.status}`);
         if (!cancelled) {
@@ -41,7 +41,7 @@ export default function StorageTargetPicker({ targetType, onSelect, onClose }) {
       setLoading(true);
       setError("");
       try {
-        const response = await fetch(`${API}/api/folders?path=${encodeURIComponent(currentPath)}`);
+        const response = await fetchLocalApi(`${API}/api/folders?path=${encodeURIComponent(currentPath)}`);
         const data = await response.json().catch(() => []);
         if (!response.ok) throw new Error(data?.error || `HTTP ${response.status}`);
         if (!cancelled) setItems(data || []);

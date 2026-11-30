@@ -56,11 +56,13 @@ test("live localhost API scans small and wide roots and reports a repeated snaps
     await fs.writeFile(path.join(directory, "entry.txt"), "x");
   }
   const port = await unusedLoopbackPort();
+  const token = "d".repeat(64);
   const server = spawn(process.execPath, ["src/index.mjs"], {
     cwd: path.join(workspace, "server"),
     env: {
       ...process.env,
       DISKLENS_PORT: String(port),
+      DISKLENS_API_TOKEN: token,
       DISKLENS_DB_PATH: dbPath,
       DISKLENS_CONFIG_DIR: configPath,
       DISKLENS_LOG_LEVEL: "error",
@@ -84,14 +86,14 @@ test("live localhost API scans small and wide roots and reports a repeated snaps
 
   const base = `http://127.0.0.1:${port}`;
   const getJson = async (url) => {
-    const response = await fetch(`${base}${url}`);
+    const response = await fetch(`${base}${url}`, { headers: { "x-disklens-token": token } });
     const body = await response.json();
     if (!response.ok) throw new Error(body.error || `HTTP ${response.status}`);
     return body;
   };
   const postJson = async (url, body) => {
     const response = await fetch(`${base}${url}`, {
-      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+      method: "POST", headers: { "content-type": "application/json", "x-disklens-token": token }, body: JSON.stringify(body),
     });
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
@@ -100,6 +102,8 @@ test("live localhost API scans small and wide roots and reports a repeated snaps
 
   try {
     await waitFor(async () => (await getJson("/api/health")).ok);
+    assert.equal((await fetch(`${base}/api/scans/history`)).status, 401);
+    await assert.rejects(postJson("/api/scans", { phase: "start", root: rootA, scanId: "unreserved" }), /job credential/);
     const started = await postJson("/api/scans/run", { roots: [rootA, rootB, wideRoot], addNewRoot: true });
     assert.equal(started.status, 202);
     const waitForRoot = (root) => waitFor(async () => {

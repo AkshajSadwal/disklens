@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import { API } from "../../lib/api";
+import { API, fetchLocalApi } from "../../lib/api";
 import { formatBytes, formatDate } from "../../lib/formatters";
 import Icon from "../common/Icon";
 
@@ -42,8 +42,8 @@ export default function AiStoragePanel({ onClose, embedded = false }) {
     async function load() {
       try {
         const [statusResponse, programsResponse] = await Promise.all([
-          fetch(`${API}/api/ai/status`),
-          fetch(`${API}/api/programs`),
+          fetchLocalApi(`${API}/api/ai/status`),
+          fetchLocalApi(`${API}/api/programs`),
         ]);
         const statusData = await statusResponse.json().catch(() => null);
         setStatus(statusData);
@@ -99,7 +99,7 @@ export default function AiStoragePanel({ onClose, embedded = false }) {
     let cancelled = false;
     const timer = setTimeout(async () => {
       try {
-        const response = await fetch(`${API}/api/ai/storage/search?type=${encodeURIComponent(targetType)}&q=${encodeURIComponent(query)}`);
+        const response = await fetchLocalApi(`${API}/api/ai/storage/search?type=${encodeURIComponent(targetType)}&q=${encodeURIComponent(query)}`);
         const data = await response.json().catch(() => null);
         if (!response.ok) throw new Error(data?.error || `HTTP ${response.status}`);
         if (!cancelled) setTargetResults(data.items || []);
@@ -140,7 +140,7 @@ export default function AiStoragePanel({ onClose, embedded = false }) {
     setTopData(null);
     setTargetData(null);
     try {
-      const response = await fetch(`${API}/api/ai/storage/top/preview`, {
+      const response = await fetchLocalApi(`${API}/api/ai/storage/top/preview`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ limit: Math.min(50, Math.max(1, Number(limit) || 10)), include }),
@@ -161,10 +161,10 @@ export default function AiStoragePanel({ onClose, embedded = false }) {
     setTopData(null);
     setTargetData(null);
     try {
-      const response = await fetch(`${API}/api/ai/storage/top`, {
+      const response = await fetchLocalApi(`${API}/api/ai/storage/top`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify(topPreview ? { previewId: topPreview.previewId } : { limit: Math.min(50, Math.max(1, Number(limit) || 10)), include }),
+        body: JSON.stringify(topPreview ? { previewId: topPreview.previewId } : { localOnly: true, limit: Math.min(50, Math.max(1, Number(limit) || 10)), include }),
       });
       const data = await response.json().catch(() => null);
       if (!response.ok) throw new Error(data?.error || `HTTP ${response.status}`);
@@ -188,7 +188,7 @@ export default function AiStoragePanel({ onClose, embedded = false }) {
     setTargetData(null);
     setTopData(null);
     try {
-      const response = await fetch(`${API}/api/ai/storage/target/preview`, {
+      const response = await fetchLocalApi(`${API}/api/ai/storage/target/preview`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
@@ -216,10 +216,11 @@ export default function AiStoragePanel({ onClose, embedded = false }) {
     setTargetData(null);
     setTopData(null);
     try {
-      const response = await fetch(`${API}/api/ai/storage/target`, {
+      const response = await fetchLocalApi(`${API}/api/ai/storage/target`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(targetPreview ? { previewId: targetPreview.previewId } : {
+          localOnly: true,
           type: selectedTarget.type,
           id: selectedTarget.id,
           name: selectedTarget.name,
@@ -310,10 +311,12 @@ export default function AiStoragePanel({ onClose, embedded = false }) {
               <div className="dl-ai-note">Hosted advice sends only a small summary of the selected items (program names, file type and size, and coarse location category). It never sends file contents or full paths. Provider billing may apply. No files are deleted.</div>
               {topPreview && <div className="dl-ai-preview" role="region" aria-label="Hosted AI input preview">
                 <div className="dl-ai-preview-head"><strong>Review before sending</strong><span>{topPreview.provider} · {topPreview.model}</span></div>
+                <p>{topPreview.destination}</p>
                 <p>{topPreview.inputBytes.toLocaleString()} input bytes · about {topPreview.estimatedInputTokens.toLocaleString()} tokens · up to {topPreview.maxResponseTokens} response tokens. Token count is an estimate.</p>
-                <pre>{JSON.stringify(topPreview.requestBody, null, 2)}</pre>
-                <small>Preview expires in 5 minutes. Sending submits this same server-held snapshot; it does not re-read the index.</small>
+                <pre>{JSON.stringify(topPreview.requestBody)}</pre>
+                <small>Preview expires in 5 minutes. Program names and other metadata can reveal sensitive details. Review the exact request before sending.</small>
                 <button className="dl-primary-btn" onClick={runTopAnalysis} disabled={topLoading}>{topLoading ? "Analyzing..." : `Send to ${topPreview.provider}`}</button>
+                <button onClick={() => setTopPreview(null)} disabled={topLoading}>Cancel preview</button>
               </div>}
             </div>
           ) : (
@@ -353,10 +356,12 @@ export default function AiStoragePanel({ onClose, embedded = false }) {
                   </button>
                   {targetPreview && <div className="dl-ai-preview" role="region" aria-label="Hosted AI input preview">
                     <div className="dl-ai-preview-head"><strong>Review before sending</strong><span>{targetPreview.provider} · {targetPreview.model}</span></div>
+                    <p>{targetPreview.destination}</p>
                     <p>{targetPreview.inputBytes.toLocaleString()} input bytes · about {targetPreview.estimatedInputTokens.toLocaleString()} tokens · up to {targetPreview.maxResponseTokens} response tokens. Token count is an estimate.</p>
-                    <pre>{JSON.stringify(targetPreview.requestBody, null, 2)}</pre>
-                    <small>Preview expires in 5 minutes. Sending submits this same server-held snapshot; it does not re-read the index.</small>
+                    <pre>{JSON.stringify(targetPreview.requestBody)}</pre>
+                    <small>Preview expires in 5 minutes. Review the metadata for sensitive details. Analysis cannot establish that a target is safe to delete.</small>
                     <button className="dl-primary-btn" onClick={runTargetAnalysis} disabled={targetLoading}>{targetLoading ? "Analyzing..." : `Send to ${targetPreview.provider}`}</button>
+                    <button onClick={() => setTargetPreview(null)} disabled={targetLoading}>Cancel preview</button>
                   </div>}
                 </div>
               )}

@@ -35,7 +35,7 @@ export function ensureSafeDeletePath(targetPath, platform = process.platform) {
   const volumeRoot = path.parse(normalized).root;
   const protectedPaths = platform === "win32"
     ? [process.env.WINDIR || "C:\\Windows", process.env.ProgramFiles || "C:\\Program Files", process.env["ProgramFiles(x86)"] || "C:\\Program Files (x86)", process.env.ProgramData || "C:\\ProgramData"]
-    : process.platform === "darwin"
+    : platform === "darwin"
       ? ["/System", "/Library", "/bin", "/sbin", "/usr", "/etc", "/private"]
       : ["/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/root", "/run", "/sbin", "/sys", "/usr", "/var"];
 

@@ -1,5 +1,4 @@
-import fs from "node:fs";
-import path from "node:path";
+import "./localEnv.mjs";
 import Fastify from "fastify";
 
 import { createDatabase } from "./db/database.mjs";
@@ -16,56 +15,43 @@ import { registerAIRoutes } from "./routes/ai.mjs";
 import { registerDriveRoutes } from "./routes/drives.mjs";
 import { registerCleanupRoutes } from "./routes/cleanup.mjs";
 import { registerAppRoutes } from "./routes/app.mjs";
-import { installDiskLensOriginPolicy } from "./security/localOrigin.mjs";
+import { registerLocalDataRoutes } from "./routes/localData.mjs";
+import { installDiskLensCallerPolicy, installDiskLensOriginPolicy } from "./security/localOrigin.mjs";
 import { requireSupportedNodeRuntime } from "../../shared/nodeRuntime.mjs";
 
 requireSupportedNodeRuntime("DiskLens server");
 
-function loadLocalEnv() {
-  const envFile = path.resolve(process.cwd(), ".env");
-  if (!fs.existsSync(envFile)) return;
-  for (const rawLine of fs.readFileSync(envFile, "utf8").split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith("#")) continue;
-    const match = line.match(/^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/);
-    if (!match || Object.hasOwn(process.env, match[1])) continue;
-    let value = match[2].trim();
-    if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
-      value = value.slice(1, -1);
-    } else {
-      value = value.replace(/\s+#.*$/, "").trim();
-    }
-    process.env[match[1]] = value;
-  }
-}
-
-loadLocalEnv();
-
 const portValue = Number(process.env.DISKLENS_PORT || 4000);
 const port = Number.isInteger(portValue) && portValue > 0 && portValue <= 65535 ? portValue : 4000;
 const dbPath = process.env.DISKLENS_DB_PATH || "disklens.db";
+const token = process.env.DISKLENS_API_TOKEN;
+if (!/^[a-f0-9]{64}$/.test(token || "")) {
+  throw new Error("Start DiskLens with its launcher or configure DISKLENS_API_TOKEN for direct development.");
+}
 const app = Fastify({
   logger: { level: process.env.DISKLENS_LOG_LEVEL || "info" },
   bodyLimit: 5 * 1024 * 1024,
   requestTimeout: 30_000,
 });
 
+installDiskLensCallerPolicy(app, { port, token });
 await installDiskLensOriginPolicy(app);
 
 const db = createDatabase(dbPath);
 registerHealthRoutes(app);
-registerScanRoutes(app, db);
+const scans = registerScanRoutes(app, db, { port });
 registerItemRoutes(app, db);
 registerRootRoutes(app, db);
 registerDriveRoutes(app, db);
 registerStorageRoutes(app, db);
 registerFolderRoutes(app, db);
 registerExplorerRoutes(app, db);
-registerDeleteRoutes(app, db);
+const deletions = registerDeleteRoutes(app, db);
 registerProgramRoutes(app, db);
-registerAIRoutes(app, db);
+const analysis = registerAIRoutes(app, db);
 registerCleanupRoutes(app, db);
 registerAppRoutes(app);
+registerLocalDataRoutes(app, db, { scans, deletions, analysis });
 
 app.addHook("onClose", async () => {
   try { db.close(); } catch {}

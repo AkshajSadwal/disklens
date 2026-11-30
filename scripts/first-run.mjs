@@ -1,14 +1,15 @@
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline/promises";
 import { stdin, stdout } from "node:process";
+import { requestManagedScan } from "../collector/src/managedScan.mjs";
 
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 export function getUserDataDirectory() {
+  if (process.env.DISKLENS_DATA_DIR) return path.resolve(process.env.DISKLENS_DATA_DIR);
   if (process.platform === "win32") return path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"), "DiskLens");
   if (process.platform === "darwin") return path.join(os.homedir(), "Library", "Application Support", "DiskLens");
   return path.join(process.env.XDG_DATA_HOME || path.join(os.homedir(), ".local", "share"), "DiskLens");
@@ -41,16 +42,6 @@ export function prepareUserDataDirectory() {
   return dataDirectory;
 }
 
-async function runCollector(roots, apiUrl, dataDirectory) {
-  const env = { ...process.env, DISKLENS_SERVER: apiUrl, DISKLENS_DATA_DIR: dataDirectory };
-  const collector = path.join(projectRoot, "collector", "src", "index.mjs");
-  await new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [collector, ...roots], { cwd: projectRoot, env, stdio: "inherit" });
-    child.once("error", reject);
-    child.once("exit", (code, signal) => code === 0 ? resolve() : reject(new Error(signal ? `Collector stopped (${signal}).` : `Collector exited with code ${code}.`)));
-  });
-}
-
 function formatBytes(value) {
   const bytes = Number(value) || 0;
   if (bytes <= 0) return "unavailable";
@@ -78,7 +69,7 @@ function printSystemSummary(roots) {
   }
 }
 
-export async function runFirstRun(apiUrl, dataDirectory = getUserDataDirectory()) {
+export async function runFirstRun(apiUrl, dataDirectory = getUserDataDirectory(), token = process.env.DISKLENS_API_TOKEN) {
   const marker = path.join(dataDirectory, "first-run.json");
   fs.mkdirSync(dataDirectory, { recursive: true });
   if (fs.existsSync(marker)) return;
@@ -120,7 +111,7 @@ export async function runFirstRun(apiUrl, dataDirectory = getUserDataDirectory()
       return;
     }
     try {
-      await runCollector(roots, apiUrl, dataDirectory);
+      await requestManagedScan({ server: apiUrl, token, roots });
       fs.writeFileSync(marker, JSON.stringify({ completedAt: new Date().toISOString(), roots }, null, 2));
     } catch (error) {
       // A failed first scan must not prevent the UI from opening. The marker is

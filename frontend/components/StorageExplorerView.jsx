@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import Icon from "./common/Icon";
 import Sunburst from "./Sunburst";
 import { formatBytes, formatDate } from "../lib/formatters";
-import { API } from "../lib/api";
+import { API, fetchLocalApi } from "../lib/api";
 
 const SAVED_FILTERS_KEY = "disklens.explorer.saved-filters";
 const MAX_SAVED_FILTERS = 20;
@@ -83,7 +83,7 @@ export default function StorageExplorerView({
       setSearchError("");
       try {
         const params = makeSearchParams(searchPage, 50);
-        const response = await fetch(`${API}/api/explorer/search?${params}`, { signal: controller.signal });
+        const response = await fetchLocalApi(`${API}/api/explorer/search?${params}`, { signal: controller.signal });
         const data = await response.json().catch(() => null);
         if (!response.ok) throw new Error(data?.error || `Search failed (${response.status}).`);
         if (!cancelled) {
@@ -133,14 +133,14 @@ export default function StorageExplorerView({
   async function exportCsv() {
     setExportBusy(true); setExportMessage(""); setSearchError("");
     try {
-      const firstResponse = await fetch(`${API}/api/explorer/search?${makeSearchParams(1, 100)}`);
+      const firstResponse = await fetchLocalApi(`${API}/api/explorer/search?${makeSearchParams(1, 100)}`);
       const first = await firstResponse.json().catch(() => null);
       if (!firstResponse.ok) throw new Error(first?.error || `Export failed (${firstResponse.status}).`);
       const total = Number(first?.pagination?.total) || 0;
       const pages = Math.min(Number(first?.pagination?.totalPages) || 1, Math.ceil(MAX_EXPORT_ROWS / 100));
       const rows = [...(first.items || [])];
       for (let page = 2; page <= pages; page += 1) {
-        const response = await fetch(`${API}/api/explorer/search?${makeSearchParams(page, 100)}`);
+        const response = await fetchLocalApi(`${API}/api/explorer/search?${makeSearchParams(page, 100)}`);
         const data = await response.json().catch(() => null);
         if (!response.ok) throw new Error(data?.error || `Export failed (${response.status}).`);
         rows.push(...(data.items || []));

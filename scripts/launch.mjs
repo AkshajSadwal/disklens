@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { createServer } from "node:net";
 import { existsSync } from "node:fs";
 import { copyFile, mkdir, open, readFile, rm } from "node:fs/promises";
@@ -25,12 +26,20 @@ const dbPath = path.join(dataDirectory, "disklens.db");
 const lockPath = path.join(dataDirectory, "launcher.lock");
 let lockHandle = null;
 const launcherStartedAt = new Date().toISOString();
+const apiToken = randomBytes(32).toString("hex");
+const browserToken = randomBytes(32).toString("hex");
+
+function openSession(url, token) {
+  if (process.env.DISKLENS_NO_BROWSER === "1") return;
+  if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(url) || !/^[a-f0-9]{64}$/.test(token || "")) return;
+  openBrowser(`${url}/#disklens-session=${token}`);
+}
 
 async function acquireLauncherLock() {
   await mkdir(dataDirectory, { recursive: true });
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
-      lockHandle = await open(lockPath, "wx");
+      lockHandle = await open(lockPath, "wx", 0o600);
       await lockHandle.writeFile(JSON.stringify({ pid: process.pid, startedAt: launcherStartedAt }));
       await lockHandle.sync();
       return;
@@ -47,7 +56,7 @@ async function acquireLauncherLock() {
       if (alive) {
         if (typeof existing?.url === "string" && existing.url.startsWith("http://127.0.0.1:")) {
           console.log("DiskLens is already running. Opening the existing browser session.");
-          openBrowser(existing.url);
+          openSession(existing.url, existing.browserToken);
           process.exit(0);
         }
         throw new Error(`DiskLens is already starting (PID ${pid}). Try the shortcut again in a moment.`);
@@ -238,6 +247,7 @@ try {
     DISKLENS_PORT: String(apiPort),
     DISKLENS_WEB_ORIGIN: webUrl,
     DISKLENS_DB_PATH: dbPath,
+    DISKLENS_API_TOKEN: apiToken,
   };
 
   spawnManaged(process.execPath, [path.join(serverDir, "src", "index.mjs")], serverDir, serverEnv);
@@ -245,7 +255,7 @@ try {
   console.log(`Backend ready at ${apiUrl}`);
 
   // Run the explicit-consent first-run folder picker after the API is ready.
-  await runFirstRun(apiUrl, dataDirectory);
+  await runFirstRun(apiUrl, dataDirectory, apiToken);
 
   const nextBin = path.join(frontendDir, "node_modules", "next", "dist", "bin", "next");
   if (!existsSync(nextBin)) throw new Error("Next.js executable is missing. Re-run the launcher to install frontend dependencies.");
@@ -260,13 +270,15 @@ try {
     NODE_ENV: productionMode ? "production" : (process.env.NODE_ENV || "development"),
     PORT: String(webPort),
     DISKLENS_API_ORIGIN: apiUrl,
+    DISKLENS_API_TOKEN: apiToken,
+    DISKLENS_BROWSER_TOKEN: browserToken,
     NEXT_TELEMETRY_DISABLED: "1",
   });
   await waitFor(webUrl, 90000);
-  await updateLauncherLock({ url: webUrl });
+  await updateLauncherLock({ url: webUrl, browserToken });
   console.log(`\nDiskLens ready at ${webUrl}`);
   console.log("Keep this terminal open. Press Ctrl+C to stop DiskLens.");
-  openBrowser(webUrl);
+  openSession(webUrl, browserToken);
 } catch (error) {
   console.error(`Launcher failed: ${error.message}`);
   await shutdown(1);

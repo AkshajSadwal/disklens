@@ -1,8 +1,7 @@
-import fs from "node:fs/promises";
-import { createReadStream } from "node:fs";
 import crypto from "node:crypto";
 import path from "node:path";
 import { ensureSafeDeletePath } from "../services/deleteService.mjs";
+import { openIndexedFile } from "../services/indexedPath.mjs";
 
 const MAX_HASH_FILES = 20;
 const MAX_HASH_BYTES = 128 * 1024 * 1024;
@@ -88,7 +87,9 @@ export function registerCleanupRoutes(app, db) {
       return reply.code(400).send({ error: `Choose between 2 and ${MAX_HASH_FILES} indexed file IDs to compare.` });
     }
     const placeholders = ids.map(() => "?").join(",");
-    const rows = db.prepare(`SELECT id, root, path, name, size FROM items WHERE id IN (${placeholders}) AND type = 'file'`).all(...ids);
+    const rows = db.prepare(`SELECT id, root, path, name, size, type, modified_at AS modifiedAt,
+      access_status AS accessStatus, file_identity AS fileIdentity
+      FROM items WHERE id IN (${placeholders}) AND type = 'file'`).all(...ids);
     if (rows.length !== ids.length) return reply.code(400).send({ error: "All selected items must still be indexed files." });
     if (new Set(rows.map((item) => item.size)).size !== 1) return reply.code(400).send({ error: "Compare files of the same size to limit unnecessary hashing." });
     const totalBytes = rows.reduce((sum, item) => sum + Number(item.size), 0);
@@ -98,18 +99,25 @@ export function registerCleanupRoutes(app, db) {
     for (const row of rows) {
       try {
         ensureSafeDeletePath(row.path);
-        const stat = await fs.lstat(row.path);
-        if (!stat.isFile() || stat.isSymbolicLink() || stat.size !== Number(row.size)) throw new Error("File changed since it was indexed.");
+        const { handle, stat } = await openIndexedFile(row);
         const hash = crypto.createHash("sha256");
-        await new Promise((resolve, reject) => {
-          const stream = createReadStream(row.path);
-          stream.on("data", (chunk) => hash.update(chunk));
-          stream.once("error", reject);
-          stream.once("end", resolve);
-        });
-        hashed.push({ ...row, sha256: hash.digest("hex") });
+        try {
+          if (row.size > 0) {
+            for await (const data of handle.createReadStream({ start: 0, end: row.size - 1, autoClose: false })) hash.update(data);
+          }
+          const current = await handle.stat({ bigint: true });
+          if (stat.ctimeNs !== current.ctimeNs || stat.mtimeNs !== current.mtimeNs || stat.size !== current.size) {
+            throw new Error("File changed while computing its hash.");
+          }
+          hashed.push({ id: row.id, root: row.root, path: row.path, name: row.name, size: row.size, sha256: hash.digest("hex") });
+        } finally {
+          await handle.close();
+        }
       } catch (error) {
-        hashed.push({ id: row.id, name: row.name, path: row.path, size: row.size, error: error.message });
+        hashed.push({
+          id: row.id, name: row.name, path: row.path, size: row.size,
+          error: error.code === "STALE_INDEX" ? "The indexed file changed. Rescan before comparing it." : "This file could not be compared safely.",
+        });
       }
     }
     const groups = new Map();

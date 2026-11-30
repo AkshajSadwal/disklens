@@ -59,3 +59,14 @@ test("update check handles a repository without a published release", async () =
   assert.equal(checked.body.updateAvailable, false);
   assert.match(checked.body.message, /No public release/);
 });
+
+test("local version remains available when the explicit update check is offline", async () => {
+  let calls = 0;
+  const handlers = register({ fetchImpl: async () => { calls += 1; throw new Error("synthetic offline"); } });
+  const checked = await invoke(handlers.get("POST /api/app/update-check"));
+  assert.equal(checked.status, 502);
+  assert.match(checked.body.error, /Could not reach GitHub/);
+  assert.doesNotMatch(checked.body.error, /synthetic offline/);
+  assert.equal((await invoke(handlers.get("GET /api/app/version"))).body.version, "1.4.2");
+  assert.equal(calls, 1);
+});

@@ -1,12 +1,10 @@
 import fs from "node:fs/promises";
-import { createReadStream } from "node:fs";
 import crypto from "node:crypto";
 import { execFile } from "node:child_process";
-import { promisify } from "node:util";
 import path from "node:path";
-import { consumeAiRequest, getRuntimeAiConfig, recordAiProvider, validateProviderEndpoint } from "./aiSettings.mjs";
-
-const execFileAsync = promisify(execFile);
+import { consumeAiRequest, recordAiProvider } from "./aiSettings.mjs";
+import { providerBase, sendProviderRequest } from "./providerTransport.mjs";
+import { openIndexedFile, pathError, resolveIndexedPath, sameIndexedSnapshot } from "./indexedPath.mjs";
 
 function extractOutputText(payload) {
   if (typeof payload?.output_text === "string" && payload.output_text.trim()) {
@@ -80,6 +78,9 @@ function messagesToPrompt(input) {
 
 export function buildProviderRequest(config, input, schema, maxOutputTokens) {
   const { system, user } = messagesToPrompt(input);
+  if (config.provider === "local-rules") return null;
+  const base = providerBase(config.provider, config.endpoint);
+  const headers = providerHeaders(config);
   if (config.provider === "openai") {
     const body = {
       model: config.model,
@@ -87,8 +88,7 @@ export function buildProviderRequest(config, input, schema, maxOutputTokens) {
       max_output_tokens: maxOutputTokens,
     };
     if (schema) body.text = { format: { type: "json_schema", name: schema.name, strict: true, schema: schema.schema } };
-    const base = config.endpoint ? `${config.endpoint.replace(/\/$/, "")}/` : "https://api.openai.com/v1/";
-    return { url: `${base}responses`, headers: { "content-type": "application/json", authorization: `Bearer ${config.key}` }, body };
+    return { url: `${base}/responses`, headers, body };
   }
   if (config.provider === "anthropic") {
     const body = {
@@ -98,18 +98,16 @@ export function buildProviderRequest(config, input, schema, maxOutputTokens) {
       messages: [{ role: "user", content: user }],
     };
     if (schema) body.system += `\n\nReturn only JSON matching this schema:\n${JSON.stringify(schema.schema)}`;
-    const base = config.endpoint || "https://api.anthropic.com/v1";
     return {
-      url: `${base.replace(/\/$/, "")}/messages`,
-      headers: { "content-type": "application/json", "x-api-key": config.key, "anthropic-version": "2023-06-01" },
+      url: `${base}/messages`,
+      headers,
       body,
     };
   }
   if (config.provider === "compatible") {
-    const base = config.endpoint.replace(/\/$/, "");
     return {
       url: `${base}/chat/completions`,
-      headers: { "content-type": "application/json", ...(config.key ? { authorization: `Bearer ${config.key}` } : {}) },
+      headers,
       body: {
         model: config.model,
         messages: [...(system ? [{ role: "system", content: system }] : []), { role: "user", content: user }],
@@ -127,11 +125,31 @@ export function buildProviderRequest(config, input, schema, maxOutputTokens) {
       text: { verbosity: "low" },
     };
     if (schema) body.text.format = { type: "json_schema", name: schema.name, strict: true, schema: schema.schema };
-    const endpoint = validateProviderEndpoint(config.endpoint).replace(/\/$/, "");
-    const base = endpoint.endsWith("/openai/v1") ? `${endpoint}/` : `${endpoint}/openai/v1/`;
-    return { url: `${base}responses`, headers: { "content-type": "application/json", "api-key": config.key }, body };
+    return { url: `${base}/responses`, headers, body };
   }
   return null;
+}
+
+function providerHeaders(config) {
+  const headers = { "content-type": "application/json" };
+  if (config.provider === "anthropic") return { ...headers, "x-api-key": config.key, "anthropic-version": "2023-06-01" };
+  if (config.provider === "azure-openai") return { ...headers, "api-key": config.key };
+  if (config.key) headers.authorization = `Bearer ${config.key}`;
+  return headers;
+}
+
+export function prepareProviderAnalysis(config, prompt, outputLimit) {
+  if (config.destinationApproved === false) {
+    throw Object.assign(new Error("Confirm the provider endpoint in AI settings before preparing a hosted request."), { code: "AI_DESTINATION_BLOCKED" });
+  }
+  const maxResponseTokens = Math.min(outputLimit, config.maxResponseTokens || outputLimit);
+  const request = buildProviderRequest(config, prompt.messages, prompt.responseSchema, maxResponseTokens);
+  const body = JSON.stringify(request?.body || { messages: prompt.messages, responseSchema: prompt.responseSchema });
+  const inputBytes = Buffer.byteLength(body);
+  if (inputBytes > 32 * 1024) {
+    throw Object.assign(new Error("This preview exceeds the local AI input budget."), { code: "AI_INPUT_BUDGET_EXCEEDED" });
+  }
+  return { url: request?.url || null, body, inputBytes, maxResponseTokens };
 }
 
 function safeLocationCategory(value) {
@@ -149,7 +167,7 @@ function minimalHostedFileEvidence(evidence) {
     type: "file", extension: String(evidence.extension || "").slice(0, 24),
     size: Math.max(0, Number(evidence.size) || 0), isExecutable: Boolean(evidence.isExecutable),
     locationCategory: safeLocationCategory(evidence.path),
-    digitalSignature: { status: String(evidence.digitalSignature?.status || "Unknown").slice(0, 32), markOfWeb: Boolean(evidence.digitalSignature?.markOfWeb) },
+    digitalSignature: { status: String(evidence.digitalSignature?.status || "Unknown").slice(0, 32), markOfWeb: evidence.digitalSignature?.markOfWeb ?? null },
   };
 }
 
@@ -195,65 +213,42 @@ function minimalHostedTarget(target) {
   };
 }
 
-async function requestModel(input, schema, maxOutputTokens = 8000) {
-  const config = await getRuntimeAiConfig();
-  if (config.provider === "local-rules") {
-    const error = new Error("No hosted AI provider is configured.");
-    error.code = "AI_NOT_CONFIGURED";
-    throw error;
-  }
-  if (!config.key && config.provider !== "compatible") {
+async function requestModel(config, approved, send) {
+  if (!config.key && (config.provider !== "compatible" || config.credentialRequired)) {
     const error = new Error("The configured AI credential is unavailable from the operating system credential store.");
     error.code = "AI_NOT_CONFIGURED";
     throw error;
   }
   await consumeAiRequest();
-  maxOutputTokens = Math.min(maxOutputTokens, config.maxResponseTokens || maxOutputTokens);
+  const response = await send(approved.url, {
+    method: "POST",
+    headers: providerHeaders(config),
+    body: approved.body,
+    signal: AbortSignal.timeout(60_000),
+  });
 
-  const { system, user } = messagesToPrompt(input);
-  if (Buffer.byteLength(system) + Buffer.byteLength(user) > 32 * 1024) {
-    const error = new Error("This AI request exceeds the local input budget and was not sent.");
-    error.code = "AI_INPUT_BUDGET_EXCEEDED";
+  const { payload } = response;
+  if (!response.ok) {
+    const error = new Error(`${config.provider} returned HTTP ${response.status}.`);
+    error.status = response.status;
+    error.provider = config.provider;
     throw error;
   }
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 60_000);
 
-  try {
-    const providerRequest = buildProviderRequest(config, input, schema, maxOutputTokens);
-    if (!providerRequest) throw new Error("The configured AI provider is not supported.");
-    const response = await fetch(providerRequest.url, {
-      method: "POST",
-      headers: providerRequest.headers,
-      body: JSON.stringify(providerRequest.body),
-      signal: controller.signal,
-    });
-
-    const payload = await response.json().catch(() => null);
-    if (!response.ok) {
-      const error = new Error(`${config.provider} returned HTTP ${response.status}.`);
-      error.status = response.status;
-      error.provider = config.provider;
-      throw error;
-    }
-
-    let outputText = "";
-    if (config.provider === "anthropic") {
-      outputText = (payload?.content || [])
-        .filter((part) => part.type === "text")
-        .map((part) => part.text)
-        .join("\n").trim();
-    } else if (config.provider === "compatible") {
-      outputText = payload?.choices?.[0]?.message?.content?.trim?.() || "";
-    } else {
-      outputText = extractOutputText(payload);
-    }
-    if (!outputText) throw new Error(`${config.provider} returned an empty response.`);
-    await recordAiProvider(config.provider);
-    return { text: outputText, provider: config.provider };
-  } finally {
-    clearTimeout(timeout);
+  let outputText = "";
+  if (config.provider === "anthropic") {
+    outputText = (payload?.content || [])
+      .filter((part) => part.type === "text")
+      .map((part) => part.text)
+      .join("\n").trim();
+  } else if (config.provider === "compatible") {
+    outputText = payload?.choices?.[0]?.message?.content?.trim?.() || "";
+  } else {
+    outputText = extractOutputText(payload);
   }
+  if (!outputText) throw new Error(`${config.provider} returned an empty response.`);
+  await recordAiProvider(config.provider);
+  return { text: outputText, provider: config.provider };
 }
 
 function localRuleAnalysis(kind, input) {
@@ -354,9 +349,16 @@ function localRuleAnalysis(kind, input) {
   };
 }
 
-async function askJson(input, schema, maxOutputTokens = 8000, kind = "storage-target", fallbackData = {}) {
+async function askJson(kind, fallbackData, { config = { provider: "local-rules" }, approved, send = sendProviderRequest } = {}) {
+  if (config.provider === "local-rules") {
+    await recordAiProvider("local-rules");
+    return localRuleAnalysis(kind, fallbackData);
+  }
+  if (!approved?.url || config.destinationApproved === false) {
+    throw Object.assign(new Error("Review the hosted request before sending it."), { code: "AI_PREVIEW_REQUIRED" });
+  }
   try {
-    const result = await requestModel(input, schema, maxOutputTokens);
+    const result = await requestModel(config, approved, send);
     const parsed = parseJson(result.text);
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
       parsed.source = result.provider;
@@ -365,7 +367,6 @@ async function askJson(input, schema, maxOutputTokens = 8000, kind = "storage-ta
   } catch (error) {
     // A configured provider that is unavailable falls back to local heuristics.
     // No API key is required for the fallback path.
-    const config = await getRuntimeAiConfig();
     if (!config.localFallback) throw error;
     await recordAiProvider("local-rules");
     return localRuleAnalysis(kind, fallbackData);
@@ -402,76 +403,56 @@ function redactText(text) {
     .replace(/eyJ[A-Za-z0-9._\-]+/g, "[REDACTED_JWT]");
 }
 
-async function readHead(filePath, maxBytes) {
-  const handle = await fs.open(filePath, "r");
-  try {
-    const buffer = Buffer.allocUnsafe(maxBytes);
-    const { bytesRead } = await handle.read(buffer, 0, maxBytes, 0);
-    return buffer.subarray(0, bytesRead);
-  } finally {
-    await handle.close();
-  }
+async function readHead(handle, maxBytes) {
+  const buffer = Buffer.allocUnsafe(maxBytes);
+  const { bytesRead } = await handle.read(buffer, 0, maxBytes, 0);
+  return buffer.subarray(0, bytesRead);
 }
 
-async function hashSmallFile(filePath, size) {
+async function hashSmallFile(handle, size) {
   const maxHashBytes = 256 * 1024 * 1024;
   if (size > maxHashBytes) return { sha256: null, hashMode: "skipped-large-file" };
 
   return new Promise((resolve, reject) => {
     const hash = crypto.createHash("sha256");
-    const stream = createReadStream(filePath);
+    if (!size) return resolve({ sha256: hash.digest("hex"), hashMode: "full" });
+    const stream = handle.createReadStream({ start: 0, end: size - 1, autoClose: false });
     stream.on("data", (chunk) => hash.update(chunk));
     stream.on("error", reject);
     stream.on("end", () => resolve({ sha256: hash.digest("hex"), hashMode: "full" }));
   });
 }
 
-async function powershellSignature(filePath) {
+async function powershellSignature(handle, extension, size) {
+  const unavailable = { status: "Unavailable", signerSubject: "", signerIssuer: "", thumbprint: "", markOfWeb: null };
+  const supported = new Set([".exe", ".dll", ".sys", ".msi", ".ps1", ".psm1", ".psd1", ".cat"]);
+  if (process.platform !== "win32" || !supported.has(extension) || size <= 0 || size > 16 * 1024 * 1024) return unavailable;
   const script = String.raw`
-$path = $env:DISKLENS_AI_PATH
-$result = [ordered]@{
-  status = "Unknown"
-  signerSubject = ""
-  signerIssuer = ""
-  thumbprint = ""
-  markOfWeb = $false
-}
 try {
-  $sig = Get-AuthenticodeSignature -FilePath $path -ErrorAction Stop
-  $result.status = [string]$sig.Status
-  if ($sig.SignerCertificate) {
-    $result.signerSubject = [string]$sig.SignerCertificate.Subject
-    $result.signerIssuer = [string]$sig.SignerCertificate.Issuer
-    $result.thumbprint = [string]$sig.SignerCertificate.Thumbprint
-  }
-} catch {}
-try {
-  $zone = Get-Item -LiteralPath $path -Stream Zone.Identifier -ErrorAction Stop
-  $result.markOfWeb = $true
-} catch {}
-[PSCustomObject]$result | ConvertTo-Json -Compress
+  $data = [Convert]::FromBase64String([Console]::In.ReadToEnd())
+  $sig = Get-AuthenticodeSignature -SourcePathOrExtension $env:DISKLENS_SIGNATURE_EXTENSION -Content $data -ErrorAction Stop
+  @{
+    status = [string]$sig.Status
+    signerSubject = [string]$sig.SignerCertificate.Subject
+    signerIssuer = [string]$sig.SignerCertificate.Issuer
+    thumbprint = [string]$sig.SignerCertificate.Thumbprint
+    markOfWeb = $null
+  } | ConvertTo-Json -Compress
+} catch { exit 1 }
 `;
-
-  try {
-    const { stdout } = await execFileAsync(
-      "powershell.exe",
-      ["-NoProfile", "-NonInteractive", "-Command", script],
-      {
-        windowsHide: true,
-        maxBuffer: 1024 * 1024,
-        env: { ...process.env, DISKLENS_AI_PATH: filePath },
-      },
-    );
-    return JSON.parse(stdout || "{}");
-  } catch {
-    return {
-      status: "Unavailable",
-      signerSubject: "",
-      signerIssuer: "",
-      thumbprint: "",
-      markOfWeb: false,
-    };
-  }
+  const bytes = await readHead(handle, size);
+  if (bytes.length !== size) return unavailable;
+  return new Promise((resolve) => {
+    const child = execFile("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
+      windowsHide: true, timeout: 8000, maxBuffer: 128 * 1024,
+      env: { ...process.env, DISKLENS_SIGNATURE_EXTENSION: extension },
+    }, (error, stdout) => {
+      if (error) return resolve(unavailable);
+      try { resolve(JSON.parse(stdout)); } catch { resolve(unavailable); }
+    });
+    child.stdin.on("error", () => {});
+    child.stdin.end(bytes.toString("base64"));
+  });
 }
 
 const TEXT_EXTENSIONS = new Set([
@@ -490,39 +471,43 @@ function extractStrings(buffer) {
 }
 
 export async function collectFileEvidence(item) {
-  const stat = await fs.lstat(item.path);
-  if (!stat.isFile()) {
-    const error = new Error("Selected item is no longer a regular file.");
-    error.code = "NOT_A_FILE";
-    throw error;
+  const { handle, snapshot, stat } = await openIndexedFile(item);
+  try {
+    const extension = path.extname(item.name).toLowerCase();
+    const signature = await powershellSignature(handle, extension, Number(stat.size));
+    if (!sameIndexedSnapshot(snapshot, await resolveIndexedPath(item))) {
+      throw pathError("STALE_INDEX", "The indexed file changed during analysis. Rescan the location.");
+    }
+    const hash = await hashSmallFile(handle, Number(stat.size));
+    const evidence = {
+      path: item.path,
+      name: item.name,
+      extension,
+      size: Number(stat.size),
+      createdAt: stat.birthtime.toISOString(),
+      modifiedAt: stat.mtime.toISOString(),
+      isExecutable: EXECUTABLE_EXTENSIONS.has(extension),
+      digitalSignature: signature,
+      hash,
+    };
+
+    if (TEXT_EXTENSIONS.has(extension)) {
+      const buffer = await readHead(handle, 64 * 1024);
+      evidence.contentSample = redactText(buffer.toString("utf8"));
+      evidence.contentSampleBytes = buffer.length;
+    } else if (EXECUTABLE_EXTENSIONS.has(extension)) {
+      const buffer = await readHead(handle, 1024 * 1024);
+      evidence.embeddedStringsSample = redactText(extractStrings(buffer).join("\n"));
+      evidence.embeddedStringsBytes = buffer.length;
+    }
+
+    if (!sameIndexedSnapshot(snapshot, await resolveIndexedPath(item))) {
+      throw pathError("STALE_INDEX", "The indexed file changed during analysis. Rescan the location.");
+    }
+    return evidence;
+  } finally {
+    await handle.close();
   }
-
-  const extension = path.extname(item.name).toLowerCase();
-  const signature = await powershellSignature(item.path);
-  const hash = await hashSmallFile(item.path, stat.size);
-  const evidence = {
-    path: item.path,
-    name: item.name,
-    extension,
-    size: stat.size,
-    createdAt: stat.birthtime.toISOString(),
-    modifiedAt: stat.mtime.toISOString(),
-    isExecutable: EXECUTABLE_EXTENSIONS.has(extension),
-    digitalSignature: signature,
-    hash,
-  };
-
-  if (TEXT_EXTENSIONS.has(extension)) {
-    const buffer = await readHead(item.path, 64 * 1024);
-    evidence.contentSample = redactText(buffer.toString("utf8"));
-    evidence.contentSampleBytes = buffer.length;
-  } else if (EXECUTABLE_EXTENSIONS.has(extension)) {
-    const buffer = await readHead(item.path, 1024 * 1024);
-    evidence.embeddedStringsSample = redactText(extractStrings(buffer).join("\n"));
-    evidence.embeddedStringsBytes = buffer.length;
-  }
-
-  return evidence;
 }
 
 export function buildFileInput(evidence) {
@@ -542,8 +527,8 @@ export function buildFileInput(evidence) {
   return { messages, responseSchema, inputBytes: Buffer.byteLength(serialized), estimatedInputTokens: Math.ceil(Buffer.byteLength(serialized) / 4) };
 }
 
-export async function analyzeFileWithAI(evidence) {
-  return askJson(buildFileInput(evidence).messages, fileSchema, 5000, "file", evidence);
+export async function analyzeFileWithAI(evidence, approval) {
+  return askJson("file", evidence, approval);
 }
 
 const storageTopSchema = {
@@ -629,8 +614,8 @@ TOP STORAGE SUMMARIES:\n${JSON.stringify(minimalHostedStorageSnapshot(snapshot))
   return { messages, responseSchema, inputBytes: Buffer.byteLength(serialized), estimatedInputTokens: Math.ceil(Buffer.byteLength(serialized) / 4) };
 }
 
-export async function analyzeStorageTopWithAI(snapshot) {
-  return askJson(buildStorageTopInput(snapshot).messages, storageTopSchema, 6500, "storage-top", snapshot);
+export async function analyzeStorageTopWithAI(snapshot, approval) {
+  return askJson("storage-top", snapshot, approval);
 }
 
 export function buildStorageTargetInput(target) {
@@ -651,7 +636,7 @@ SELECTED SUMMARY:\n${JSON.stringify(minimalHostedTarget(target))}`,
   return { messages, responseSchema, inputBytes: Buffer.byteLength(serialized), estimatedInputTokens: Math.ceil(Buffer.byteLength(serialized) / 4) };
 }
 
-export async function analyzeStorageTargetWithAI(target) {
-  return askJson(buildStorageTargetInput(target).messages, storageTargetSchema, 5000, "storage-target", target);
+export async function analyzeStorageTargetWithAI(target, approval) {
+  return askJson("storage-target", target, approval);
 }
 

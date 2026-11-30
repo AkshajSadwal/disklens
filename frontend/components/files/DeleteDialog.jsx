@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import { API } from "../../lib/api";
+import { API, fetchLocalApi } from "../../lib/api";
 import { formatBytes } from "../../lib/formatters";
 import Icon from "../common/Icon";
 
@@ -9,7 +9,8 @@ export default function DeleteDialog({ items, onClose, onComplete }) {
   const [mode, setMode] = useState("recycle");
   const [selectedIds, setSelectedIds] = useState(() => new Set(items.map((item) => item.id)));
   const [confirmedPermanent, setConfirmedPermanent] = useState(false);
-  const [confirmedActivity, setConfirmedActivity] = useState(false);
+  const [plan, setPlan] = useState(null);
+  const [reviewAttempt, setReviewAttempt] = useState(0);
   const [activity, setActivity] = useState({ status: "checking", message: "Checking selected files for active use…" });
   const [deleting, setDeleting] = useState(false);
   const [error, setError] = useState("");
@@ -18,26 +19,27 @@ export default function DeleteDialog({ items, onClose, onComplete }) {
   const selectedSize = selectedItems.reduce((sum, item) => sum + Number(item.size || 0), 0);
 
   useEffect(() => {
-    if (!selectedIds.size) { setActivity(null); setConfirmedActivity(false); return undefined; }
+    setPlan(null);
+    setError("");
+    if (!selectedIds.size) { setActivity(null); return undefined; }
     let active = true;
     const controller = new AbortController();
     setActivity({ status: "checking", message: "Checking selected files for active use…" });
-    setConfirmedActivity(false);
     const timer = setTimeout(async () => {
       try {
-        const response = await fetch(`${API}/api/delete/activity-check`, {
+        const response = await fetchLocalApi(`${API}/api/delete/prepare`, {
           method: "POST", headers: { "content-type": "application/json" },
-          body: JSON.stringify({ ids: [...selectedIds] }), signal: controller.signal,
+          body: JSON.stringify({ ids: [...selectedIds], mode }), signal: controller.signal,
         });
         const data = await response.json().catch(() => null);
         if (!response.ok) throw new Error(data?.error || `Activity check failed (${response.status}).`);
-        if (active) setActivity(data);
+        if (active) { setActivity(data.activity); setPlan(data); }
       } catch (err) {
         if (active && err.name !== "AbortError") setActivity({ status: "unavailable", message: err.message });
       }
     }, 180);
     return () => { active = false; clearTimeout(timer); controller.abort(); };
-  }, [selectedIds]);
+  }, [selectedIds, mode, reviewAttempt]);
 
   function toggleItem(id) {
     setSelectedIds((prev) => {
@@ -60,18 +62,19 @@ export default function DeleteDialog({ items, onClose, onComplete }) {
       setError("Wait for the file activity check to finish before continuing.");
       return;
     }
-    if (activity?.status === "in-use" && !confirmedActivity) {
-      setError("Review the open-handle warning and confirm before continuing.");
+    if (!plan || plan.mode !== mode || plan.items.length !== selectedItems.length ||
+        plan.items.some((item) => !selectedIds.has(item.id))) {
+      setError("Review a fresh server confirmation before continuing.");
       return;
     }
 
     setDeleting(true);
     setError("");
     try {
-      const response = await fetch(`${API}/api/delete`, {
+      const response = await fetchLocalApi(`${API}/api/delete`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ ids: selectedItems.map((item) => item.id), mode }),
+        body: JSON.stringify({ ids: plan.items.map((item) => item.id), mode, confirmation: plan.confirmation }),
       });
       const data = await response.json().catch(() => null);
       if (!response.ok) throw new Error(data?.error || `HTTP ${response.status}`);
@@ -81,6 +84,7 @@ export default function DeleteDialog({ items, onClose, onComplete }) {
       onComplete(successfulIds, data);
     } catch (err) {
       setError(err.message);
+      setPlan(null);
       setDeleting(false);
     }
   }
@@ -116,10 +120,16 @@ export default function DeleteDialog({ items, onClose, onComplete }) {
           <strong>{activity.status === "checking" ? "Checking file activity" : activity.status === "in-use" ? "Some files are in use" : activity.status === "clear" ? "No open files detected" : "File activity could not be fully checked"}</strong>
           <span>{activity.message}{activity.processIds?.length ? ` Process IDs: ${activity.processIds.join(", ")}.` : ""}</span>
         </div>}
-        {activity?.status === "in-use" && <label className="dl-delete-confirm">
-          <input type="checkbox" checked={confirmedActivity} onChange={(event) => { setConfirmedActivity(event.target.checked); setError(""); }} disabled={deleting} />
-          <span>I reviewed the open-handle warning and want DiskLens to try this action. The operating system may still refuse it.</span>
-        </label>}
+        {plan && <div className="dl-delete-activity" role="status">
+          <strong>Files to be removed</strong>
+          {plan.items.filter((item) => !item.coveredBy).map((item) => <div key={item.id}>
+            {item.path} · {formatBytes(item.size)}
+            {item.contents.length > 0 && <details>
+              <summary>Review {item.contents.length} indexed descendants</summary>
+              <ul>{item.contents.map((entry) => <li key={entry.path}>{entry.path}</li>)}</ul>
+            </details>}
+          </div>)}
+        </div>}
 
         <div className="dl-delete-modes">
           <button className={`dl-delete-mode ${mode === "recycle" ? "active" : ""}`} onClick={() => { setMode("recycle"); setConfirmedPermanent(false); setError(""); }} disabled={deleting}>
@@ -140,12 +150,14 @@ export default function DeleteDialog({ items, onClose, onComplete }) {
         )}
 
         {error && <div className="dl-alert">{error}</div>}
+        {error && !plan && !deleting && <button className="dl-secondary-btn" onClick={() => setReviewAttempt((value) => value + 1)}>Review selection again</button>}
 
         <div className="dl-delete-footer">
           <div className="summary">{selectedItems.length} item{selectedItems.length === 1 ? "" : "s"} · {formatBytes(selectedSize)}</div>
           <div className="actions">
             <button className="dl-secondary-btn" onClick={onClose} disabled={deleting}>Cancel</button>
-            <button className={mode === "permanent" ? "dl-danger-btn" : "dl-primary-btn"} onClick={handleDelete} disabled={deleting || !selectedItems.length || activity?.status === "checking"}>
+            <button className={mode === "permanent" ? "dl-danger-btn" : "dl-primary-btn"} onClick={handleDelete}
+              disabled={deleting || !plan || plan.mode !== mode || (mode === "permanent" && !confirmedPermanent)}>
               {deleting ? "Deleting..." : activity?.status === "checking" ? "Checking files…" : mode === "permanent" ? "Delete permanently" : "Move to Trash / Recycle Bin"}
             </button>
           </div>

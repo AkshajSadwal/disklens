@@ -1,5 +1,14 @@
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 const SAFE_METHODS = new Set(["GET", "HEAD"]);
+import { matchesLocalCredential } from "../../shared/localCredential.mjs";
+
+export function isAuthenticatedLocalProxyRequest(request, port, token) {
+  const host = request.headers.get("host");
+  return typeof host === "string" && /^(?:localhost|127\.0\.0\.1|\[::1\]):\d+$/i.test(host) &&
+    host.slice(host.lastIndexOf(":") + 1) === String(port) &&
+    isTrustedLocalProxyRequest(request) &&
+    matchesLocalCredential(request.headers.get("x-disklens-session"), token);
+}
 
 export function isTrustedLocalProxyRequest(request) {
   let requestUrl;

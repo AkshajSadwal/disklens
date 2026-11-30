@@ -9,7 +9,10 @@ using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Text;
 public static class DiskLensRestartManager {
-  [StructLayout(LayoutKind.Sequential)] struct RM_UNIQUE_PROCESS { public uint dwProcessId; public long ProcessStartTime; }
+  [StructLayout(LayoutKind.Sequential)] struct RM_UNIQUE_PROCESS {
+    public uint dwProcessId;
+    public System.Runtime.InteropServices.ComTypes.FILETIME ProcessStartTime;
+  }
   enum RM_APP_TYPE { Unknown = 0, MainWindow = 1, OtherWindow = 2, Service = 3, Explorer = 4, Console = 5, Critical = 1000 }
   [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)] struct RM_PROCESS_INFO {
     public RM_UNIQUE_PROCESS Process;
@@ -51,8 +54,23 @@ public static class DiskLensRestartManager {
 '@
 Add-Type -TypeDefinition $source
 $paths = [Console]::In.ReadToEnd() | ConvertFrom-Json
-$pids = [DiskLensRestartManager]::Find([string[]]$paths)
-ConvertTo-Json -InputObject @($pids) -Compress`;
+$pids = @()
+try { $pids = @([DiskLensRestartManager]::Find([string[]]$paths)) } catch {}
+$blocked = $false
+$unavailable = $false
+if ($pids.Count -eq 0) {
+  foreach ($target in $paths) {
+    try {
+      $file = [System.IO.File]::Open($target, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::None)
+      $file.Dispose()
+    } catch {
+      $reason = $_.Exception.GetBaseException().HResult -band 0xffff
+      if ($reason -eq 32 -or $reason -eq 33) { $blocked = $true }
+      else { $unavailable = $true }
+    }
+  }
+}
+@{ processIds = $pids; blocked = $blocked; unavailable = $unavailable } | ConvertTo-Json -Compress`;
 
 async function collectFiles(targetPath, type, budget) {
   const files = [];
@@ -99,10 +117,15 @@ function runWindowsActivityCheck(files) {
       clearTimeout(timer);
       if (code !== 0) return reject(new Error(stderr.trim() || "Restart Manager query failed."));
       try {
-        const pids = JSON.parse(stdout.trim() || "[]");
-        resolve([...new Set((Array.isArray(pids) ? pids : [pids]).map(Number).filter((pid) => Number.isInteger(pid) && pid > 0))]);
+        const { processIds, blocked, unavailable } = JSON.parse(stdout.trim());
+        if (!Array.isArray(processIds) || typeof blocked !== "boolean" || typeof unavailable !== "boolean") {
+          throw new Error("Invalid activity check response.");
+        }
+        resolve({ processIds: [...new Set(processIds.map(Number).filter((pid) => Number.isInteger(pid) && pid > 0))],
+          blocked, unavailable });
       } catch { reject(new Error("Restart Manager returned an invalid result.")); }
     });
+    child.stdin.on("error", () => {});
     child.stdin.end(JSON.stringify(files));
   });
 }
@@ -133,11 +156,13 @@ export async function checkFilesystemActivity(targets, { platform = process.plat
     };
   }
   try {
-    const processIds = await runWindowsActivityCheck(files);
-    const status = processIds.length ? "in-use" : truncated || inaccessible ? "partial" : "clear";
+    const { processIds, blocked, unavailable } = await runWindowsActivityCheck(files);
+    const inUse = processIds.length > 0 || blocked;
+    const status = inUse ? "in-use" : truncated || inaccessible ? "partial" : unavailable ? "unavailable" : "clear";
     return {
       status, checkedPaths: files.length, processIds,
-      message: processIds.length ? "Windows reports open file handles in the selected items." : truncated ? "Checked a bounded portion; some files were not reached." : inaccessible ? "Some folder contents could not be checked." : "No active file handles were found.",
+      message: inUse ? "Windows reports an active file or sharing lock." : truncated ? "Checked a bounded portion; some files were not reached." :
+        inaccessible || unavailable ? "Some files could not be checked." : "No active file handles were found.",
     };
   } catch {
     return { status: "unavailable", checkedPaths: files.length, processIds: [], message: "Windows could not complete the open-handle check." };

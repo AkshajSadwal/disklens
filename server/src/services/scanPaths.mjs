@@ -21,6 +21,15 @@ export function pathsOverlap(first, second, platform = process.platform) {
   return isWithin(a, b) || isWithin(b, a);
 }
 
+export function isScanDescendant(root, candidate, platform = process.platform) {
+  const api = pathApi(platform);
+  if (typeof candidate !== "string" || !api.isAbsolute(candidate) ||
+      api.normalize(candidate) !== candidate || candidate.includes("\0")) return false;
+  const relative = api.relative(root, candidate);
+  if (!relative || api.isAbsolute(relative) || relative === ".." || relative.startsWith(`..${api.sep}`)) return false;
+  return platform !== "win32" || relative.split(api.sep).every((part) => !/[:. ]$|:/.test(part));
+}
+
 /** Normalize duplicate inputs and reject overlapping roots to avoid rescanning the same subtree. */
 export function normalizeScanRoots(inputs, platform = process.platform) {
   const api = pathApi(platform);

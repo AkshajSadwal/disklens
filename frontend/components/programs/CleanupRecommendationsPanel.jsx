@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import { API } from "../../lib/api";
+import { API, fetchLocalApi } from "../../lib/api";
 import { formatBytes } from "../../lib/formatters";
 
 export default function CleanupRecommendationsPanel({ onReviewDelete, refreshTick = 0 }) {
@@ -21,9 +21,9 @@ export default function CleanupRecommendationsPanel({ onReviewDelete, refreshTic
       setLoading(true); setError("");
       try {
         const [recommendationResponse, duplicateResponse, historyResponse] = await Promise.all([
-          fetch(`${API}/api/cleanup/recommendations?limit=100`),
-          fetch(`${API}/api/cleanup/duplicate-groups?limit=20`),
-          fetch(`${API}/api/delete/history?limit=20`),
+          fetchLocalApi(`${API}/api/cleanup/recommendations?limit=100`),
+          fetchLocalApi(`${API}/api/cleanup/duplicate-groups?limit=20`),
+          fetchLocalApi(`${API}/api/delete/history?limit=20`),
         ]);
         const [recommendationData, duplicateData, historyData] = await Promise.all([
           recommendationResponse.json().catch(() => null), duplicateResponse.json().catch(() => null),
@@ -61,7 +61,7 @@ export default function CleanupRecommendationsPanel({ onReviewDelete, refreshTic
   async function compare(group) {
     setHashing(group.size); setError("");
     try {
-      const response = await fetch(`${API}/api/cleanup/duplicates/hash`, {
+      const response = await fetchLocalApi(`${API}/api/cleanup/duplicates/hash`, {
         method: "POST", headers: { "content-type": "application/json" },
         body: JSON.stringify({ ids: group.ids }),
       });

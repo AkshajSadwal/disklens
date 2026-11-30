@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { API } from "../lib/api";
+import { API, fetchLocalApi } from "../lib/api";
 import Icon from "./common/Icon";
 import { formatBytes } from "../lib/formatters";
 
@@ -149,7 +149,7 @@ export default function HomeDashboard({
       try {
         const responses = await Promise.all(
           roots.map(async (root) => {
-            const response = await fetch(
+            const response = await fetchLocalApi(
               `${API}/api/folders?path=${encodeURIComponent(root.root)}`,
               { signal: controller.signal },
             );
@@ -203,7 +203,7 @@ export default function HomeDashboard({
     async function loadPrograms() {
       setProgramsLoading(true);
       try {
-        const response = await fetch(`${API}/api/programs`, { signal: controller.signal });
+        const response = await fetchLocalApi(`${API}/api/programs`, { signal: controller.signal });
         const data = await response.json().catch(() => null);
         if (!response.ok) throw new Error(data?.error || `HTTP ${response.status}`);
         setPrograms(Array.isArray(data?.programs) ? data.programs : []);
@@ -236,7 +236,7 @@ export default function HomeDashboard({
     const controller = new AbortController();
     async function loadScanHistory() {
       try {
-        const response = await fetch(`${API}/api/scans/history?limit=8`, { signal: controller.signal });
+        const response = await fetchLocalApi(`${API}/api/scans/history?limit=8`, { signal: controller.signal });
         const data = await response.json().catch(() => null);
         if (!response.ok) throw new Error(data?.error || `HTTP ${response.status}`);
         setScanHistory(data?.runs || []);

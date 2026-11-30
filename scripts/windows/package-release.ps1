@@ -23,8 +23,15 @@ if (-not (Test-Path (Join-Path $Root "frontend/.next/BUILD_ID"))) {
   throw "Frontend production build is missing. Run npm run build in frontend first."
 }
 
-Remove-Item -LiteralPath $Stage -Recurse -Force -ErrorAction SilentlyContinue
-New-Item -ItemType Directory -Force -Path $Stage | Out-Null
+if (Test-Path -LiteralPath $Stage) {
+  $stageInfo = Get-Item -LiteralPath $Stage
+  if (-not $stageInfo.PSIsContainer -or ($stageInfo.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+      (Get-ChildItem -LiteralPath $Stage -Force | Select-Object -First 1)) {
+    throw "OutputDirectory must be a new or empty directory. Existing files were preserved."
+  }
+} else {
+  New-Item -ItemType Directory -Path $Stage | Out-Null
+}
 
 function Copy-ProjectTree([string]$Source, [string]$Destination, [string[]]$ExcludedDirectories, [string[]]$ExcludedFiles) {
   New-Item -ItemType Directory -Force -Path $Destination | Out-Null
@@ -35,7 +42,10 @@ function Copy-ProjectTree([string]$Source, [string]$Destination, [string[]]$Excl
   if ($LASTEXITCODE -ge 8) { throw "Failed to stage $Source (robocopy exit $LASTEXITCODE)." }
 }
 
-Copy-ProjectTree (Join-Path $Root "server") (Join-Path $Stage "server") @((Join-Path $Root "server/coverage")) @(".env", ".env.*", "*.db", "*.db-shm", "*.db-wal", "*.sqlite", "*.sqlite3", "*.log")
+$privateServerFiles = @(".env", ".env.*", ".envrc", ".npmrc", "*.db", "*.db-shm", "*.db-wal", "*.sqlite", "*.sqlite3",
+  "*.sqlite-wal", "*.sqlite-shm", "*.sqlite3-wal", "*.sqlite3-shm", "*.log", "*.tmp", "ai-settings.json",
+  "ai-key.dpapi", "ai-key.local.enc", "launcher.lock")
+Copy-ProjectTree (Join-Path $Root "server") (Join-Path $Stage "server") @((Join-Path $Root "server/coverage")) $privateServerFiles
 Copy-ProjectTree (Join-Path $Root "frontend") (Join-Path $Stage "frontend") @((Join-Path $Root "frontend/.next/cache"), (Join-Path $Root "frontend/coverage")) @(".env", ".env.*", ".envrc", "*.local", "*.log")
 Copy-ProjectTree (Join-Path $Root "collector") (Join-Path $Stage "collector") @() @(".env", ".env.*", "*.log")
 Copy-ProjectTree (Join-Path $Root "shared") (Join-Path $Stage "shared") @() @(".env", ".env.*", "*.log")

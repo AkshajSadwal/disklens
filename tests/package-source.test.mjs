@@ -19,8 +19,12 @@ test("source package includes app sources but excludes secrets, databases, depen
   }
   await Promise.all([
     fs.writeFile(path.join(sourceRoot, "README.md"), "source readme"),
+    fs.writeFile(path.join(sourceRoot, "local-notes.txt"), "untracked fixture"),
     fs.writeFile(path.join(sourceRoot, ".env.example"), "OPENAI_API_KEY="),
     fs.writeFile(path.join(sourceRoot, ".env"), "OPENAI_API_KEY=private"),
+    fs.writeFile(path.join(sourceRoot, ".envrc"), "export FIXTURE_PRIVATE_VALUE=1"),
+    fs.writeFile(path.join(sourceRoot, "server/launcher.log"), "private log fixture"),
+    fs.writeFile(path.join(sourceRoot, "server/config.tmp"), "temporary fixture"),
     fs.writeFile(path.join(sourceRoot, "server/package.json"), '{"version":"1.0.0"}'),
     fs.writeFile(path.join(sourceRoot, "server/src/main.mjs"), "export {};"),
     fs.writeFile(path.join(sourceRoot, "server/disklens.db"), "database fixture"),
@@ -31,15 +35,18 @@ test("source package includes app sources but excludes secrets, databases, depen
     fs.writeFile(path.join(sourceRoot, ".ssh/id_ed25519"), "private key fixture"),
   ]);
 
+  await execFileAsync("git", ["init", "--quiet"], { cwd: sourceRoot, windowsHide: true });
+  await execFileAsync("git", ["add", "--force", "--", ".", ":(exclude)local-notes.txt"], { cwd: sourceRoot, windowsHide: true });
   const result = await createSourcePackage({ sourceRoot, outputDirectory, version: "1.0.0", tag: "v1.0.0" });
   assert.equal(result.fileCount, 4);
   const { stdout } = await execFileAsync("tar", ["-tzf", result.archive], { windowsHide: true });
   const members = stdout.split(/\r?\n/).filter(Boolean);
   assert.ok(members.includes("DiskLens-1.0.0/README.md"));
+  assert.ok(!members.includes("DiskLens-1.0.0/local-notes.txt"));
   assert.ok(members.includes("DiskLens-1.0.0/.env.example"));
   assert.ok(members.includes("DiskLens-1.0.0/server/package.json"));
   assert.ok(members.includes("DiskLens-1.0.0/server/src/main.mjs"));
-  assert.equal(members.some((name) => /(?:^|\/)(?:\.env$|disklens\.db|node_modules|\.next|id_ed25519|ai-key\.local\.enc)/i.test(name)), false);
+  assert.equal(members.some((name) => /(?:^|\/)(?:\.env$|\.envrc$|launcher\.log$|config\.tmp$|disklens\.db|node_modules|\.next|id_ed25519|ai-key\.local\.enc)/i.test(name)), false);
   await assert.rejects(createSourcePackage({ sourceRoot, outputDirectory, version: "1.0.0", tag: "v2.0.0" }), /does not match/);
   await assert.rejects(createSourcePackage({ sourceRoot, outputDirectory: path.join(sourceRoot, "out"), version: "1.0.0" }), /outside the project tree/);
 });

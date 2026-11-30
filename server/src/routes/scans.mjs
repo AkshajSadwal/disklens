@@ -1,12 +1,14 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { spawn, execFile } from "node:child_process";
 import { promisify } from "node:util";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline/promises";
-import { canonicalScanPath, normalizeScanRoots, pathsOverlap } from "../services/scanPaths.mjs";
+import { canonicalScanPath, isScanDescendant, normalizeScanRoots, pathsOverlap } from "../services/scanPaths.mjs";
 import { classifyScanJobRoots } from "../services/scanJobs.mjs";
+import { matchesLocalCredential } from "../../../shared/localCredential.mjs";
+import { upsertDrive } from "./drives.mjs";
 import { stdin, stdout } from "node:process";
 
 const execFileAsync = promisify(execFile);
@@ -20,13 +22,16 @@ function countValue(value) {
   return Number.isFinite(n) ? Math.max(0, Math.floor(n)) : 0;
 }
 
-export function registerScanRoutes(app, db) {
+export function registerScanRoutes(app, db, {
+  port = 4000, spawnCollector = spawn, platform = process.platform, runPickerCommand = execFileAsync,
+} = {}) {
   // Each scan job may contain several roots that the collector processes in order.
   // Every root points to the same job so cancellation always stops the full batch.
   const activeScans = new Map();
   // Preserve the just-finished job's result briefly so queued roots cannot be
   // mistaken for old successful scans from a previous run.
   const recentScanOutcomes = new Map();
+  let indexRevision = 0;
   const pathKey = (value) => canonicalScanPath(value);
   function rememberJobOutcome(job, exitCode, spawnFailed = false) {
     for (const outcome of classifyScanJobRoots(job, exitCode, spawnFailed)) {
@@ -35,15 +40,13 @@ export function registerScanRoutes(app, db) {
     while (recentScanOutcomes.size > 500) recentScanOutcomes.delete(recentScanOutcomes.keys().next().value);
   }
   function cleanupUnfinished(job, finalStatus) {
-    const rows = db.prepare("SELECT scan_id FROM scan_runs WHERE status = 'running' AND root = ?");
-    const clean = db.transaction((root) => {
-      for (const row of rows.all(root)) {
-        db.prepare("DELETE FROM staged_items WHERE scan_id = ?").run(row.scan_id);
-        db.prepare("UPDATE scan_runs SET status = ?, completed_at = ? WHERE scan_id = ?")
-          .run(finalStatus, new Date().toISOString(), row.scan_id);
+    db.transaction(() => {
+      for (const scanId of job.scanIds.values()) {
+        const changed = db.prepare("UPDATE scan_runs SET status = ?, completed_at = ? WHERE scan_id = ? AND status = 'running'")
+          .run(finalStatus, new Date().toISOString(), scanId);
+        if (changed.changes) db.prepare("DELETE FROM staged_items WHERE scan_id = ?").run(scanId);
       }
-    });
-    for (const root of job.roots) clean(root);
+    })();
   }
   const startRun = db.prepare(`
     INSERT INTO scan_runs (scan_id, root, status, started_at, completed_at, item_count)
@@ -52,14 +55,14 @@ export function registerScanRoutes(app, db) {
   const insertStaged = db.prepare(`
     INSERT INTO staged_items (
       scan_id, root, path, name, type, size, created_at, modified_at,
-      access_status, error_code
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      access_status, error_code, file_identity
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
   app.post("/api/scans/pick", async (request, reply) => {
     try {
       let selected = "";
-      if (process.platform === "win32") {
+      if (platform === "win32") {
         const script = String.raw`
 Add-Type -AssemblyName System.Windows.Forms
 $dialog = New-Object System.Windows.Forms.FolderBrowserDialog
@@ -69,21 +72,21 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
   [Console]::Out.WriteLine($dialog.SelectedPath)
 }
 `;
-        const { stdout } = await execFileAsync("powershell.exe", ["-NoProfile", "-STA", "-Command", script], { maxBuffer: 1024 * 1024 });
+        const { stdout } = await runPickerCommand("powershell.exe", ["-NoProfile", "-STA", "-Command", script], { maxBuffer: 1024 * 1024 });
         selected = stdout.trim();
-      } else if (process.platform === "darwin") {
+      } else if (platform === "darwin") {
         const script = 'POSIX path of (choose folder with prompt "Choose a folder for DiskLens to index")';
-        const { stdout } = await execFileAsync("osascript", ["-e", script]);
+        const { stdout } = await runPickerCommand("osascript", ["-e", script]);
         selected = stdout.trim();
       } else {
         try {
-          const { stdout } = await execFileAsync("zenity", ["--file-selection", "--directory", "--title=Choose a folder for DiskLens to index"]);
+          const { stdout } = await runPickerCommand("zenity", ["--file-selection", "--directory", "--title=Choose a folder for DiskLens to index"]);
           selected = stdout.trim();
         } catch (error) {
           if (error.code === 1) return { cancelled: true };
           if (error.code !== "ENOENT") throw error;
           try {
-            const { stdout } = await execFileAsync("kdialog", ["--getexistingdirectory", process.env.HOME || "/"]);
+            const { stdout } = await runPickerCommand("kdialog", ["--getexistingdirectory", process.env.HOME || "/"]);
             selected = stdout.trim();
           } catch (fallbackError) {
             if (fallbackError.code === 1) return { cancelled: true };
@@ -110,13 +113,14 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       return { cancelled: false, root };
     } catch (error) {
       // AppleScript returns a non-zero code when the user closes the dialog.
-      if (process.platform === "darwin" && error.code === 1) return { cancelled: true };
-      request.log.warn({ err: error }, "Native folder picker could not be opened");
-      return reply.code(500).send({ error: `Could not open the folder picker: ${error.message}` });
+      if (platform === "darwin" && error.code === 1) return { cancelled: true };
+      request.log.warn({ code: error.code }, "Native folder picker could not be opened");
+      return reply.code(500).send({ code: "FOLDER_PICKER_FAILED", error: "Could not open the system folder picker." });
     }
   });
 
   app.post("/api/scans/run", async (request, reply) => {
+    const startingRevision = indexRevision;
     const requested = Array.isArray(request.body?.roots)
       ? request.body.roots
       : [request.body?.root];
@@ -128,42 +132,59 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     try {
       roots = normalizeScanRoots(requested);
     } catch (error) {
-      return reply.code(400).send({ error: error.message, code: error.code, roots: error.roots || [] });
+      return reply.code(400).send({ error: "Choose distinct, non-overlapping scan locations.", code: error.code || "INVALID_SCAN_ROOT" });
     }
     if (!roots.length) return reply.code(400).send({ error: "Choose at least one scan location." });
 
     for (const root of roots) {
       let stat;
-      try { stat = await fs.lstat(root); } catch { return reply.code(400).send({ error: `The selected scan folder is unavailable: ${root}` }); }
-      if (stat.isSymbolicLink()) return reply.code(400).send({ error: `Scan target cannot be a symbolic link: ${root}` });
-      if (!stat.isDirectory()) return reply.code(400).send({ error: `The selected scan target must be a folder: ${root}` });
+      try {
+        stat = await fs.lstat(root);
+        if (pathKey(await fs.realpath(root)) !== pathKey(root)) {
+          return reply.code(400).send({ error: "Choose the folder's canonical location instead of an alias." });
+        }
+      } catch { return reply.code(400).send({ code: "SCAN_ROOT_UNAVAILABLE", error: "A selected scan folder is unavailable." }); }
+      if (stat.isSymbolicLink()) return reply.code(400).send({ error: "A selected scan target is a symbolic link." });
+      if (!stat.isDirectory()) return reply.code(400).send({ error: "Each scan target must be a folder." });
       const knownRoot = db.prepare("SELECT 1 AS ok FROM scan_runs WHERE root = ? LIMIT 1").get(root)
         || db.prepare("SELECT 1 AS ok FROM drives WHERE root = ? LIMIT 1").get(root)
         || db.prepare("SELECT 1 AS ok FROM items WHERE root = ? LIMIT 1").get(root);
       if (!knownRoot && request.body?.addNewRoot !== true) {
-        return reply.code(403).send({ error: `Choose Add folder first to add ${root} to the DiskLens index.` });
+        return reply.code(403).send({ error: "Choose Add folder first to add this location to the DiskLens index." });
       }
-      const conflictingJob = [...new Set(activeScans.values())].find((job) => job.roots.some((activeRoot) => pathsOverlap(activeRoot, root)));
-      if (conflictingJob) return reply.code(409).send({ error: `${root} overlaps an already active scan location.` });
+    }
+
+    // Check and reserve without yielding between the overlap check and registration.
+    if (startingRevision !== indexRevision) {
+      return reply.code(409).send({ code: "SCAN_INDEX_CLEARED", error: "The index was cleared. Select the folder and start again." });
+    }
+    for (const root of roots) {
+      const conflictingJob = [...activeScans.keys()].some((activeRoot) => pathsOverlap(activeRoot, root));
+      if (conflictingJob) return reply.code(409).send({ error: "A selected folder overlaps an already active scan location." });
     }
 
     for (const root of roots) recentScanOutcomes.delete(pathKey(root));
 
     const collector = path.join(projectRoot, "collector", "src", "index.mjs");
-    const port = Number(process.env.DISKLENS_PORT || 4000);
-    const child = spawn(process.execPath, [collector, ...roots], {
+    const scanIds = new Map(roots.map((root) => [root, randomUUID()]));
+    const token = randomBytes(32).toString("hex");
+    const env = { ...process.env, DISKLENS_SERVER: `http://127.0.0.1:${port}`,
+      DISKLENS_COLLECTOR_TOKEN: token, DISKLENS_COLLECTOR_SCAN_IDS: JSON.stringify([...scanIds.values()]) };
+    delete env.DISKLENS_API_TOKEN;
+    delete env.DISKLENS_BROWSER_TOKEN;
+    const child = spawnCollector(process.execPath, [collector, ...roots], {
       cwd: projectRoot,
-      env: { ...process.env, DISKLENS_SERVER: `http://127.0.0.1:${port}` },
+      env,
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     });
-    const job = { id: randomUUID(), child, roots, currentRoot: null, cancelRequested: false, completedRoots: new Set(), startedAt: new Date().toISOString() };
+    const job = { id: randomUUID(), child, roots, scanIds, token, currentRoot: null, cancelRequested: false, completedRoots: new Set(), startedAt: new Date().toISOString() };
     child.stdin?.on("error", (error) => {
-      app.log.warn({ err: error, roots }, "Collector control pipe closed unexpectedly");
+      app.log.warn({ code: error.code, jobId: job.id }, "Collector control pipe closed unexpectedly");
     });
     for (const root of roots) activeScans.set(pathKey(root), job);
 
-    const forwardLines = (stream, level) => {
+    const readProgress = (stream) => {
       let pending = "";
       stream.setEncoding("utf8");
       stream.on("data", (chunk) => {
@@ -182,24 +203,23 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
             try { job.completedRoots.add(JSON.parse(completed[1])); } catch {}
             continue;
           }
-          app.log[level]({ root: job.currentRoot || roots[0] }, line.trim());
         }
       });
-      stream.on("end", () => { if (pending.trim()) app.log[level]({ root: job.currentRoot || roots[0] }, pending.trim()); });
     };
-    forwardLines(child.stdout, "info");
-    forwardLines(child.stderr, "warn");
+    readProgress(child.stdout);
+    // Collector stderr can contain full file paths from OS errors.
+    child.stderr.resume();
     child.once("error", (error) => {
-      app.log.error({ err: error, roots }, "Could not start the collector process");
+      app.log.error({ code: error.code, jobId: job.id }, "Could not start the collector process");
       cleanupUnfinished(job, "failed");
       rememberJobOutcome(job, null, true);
       for (const root of roots) if (activeScans.get(pathKey(root)) === job) activeScans.delete(pathKey(root));
     });
     child.once("exit", (code, signal) => {
-      if (job.cancelRequested || code !== 0) cleanupUnfinished(job, job.cancelRequested ? "aborted" : "interrupted");
+      cleanupUnfinished(job, job.cancelRequested ? "aborted" : "interrupted");
       rememberJobOutcome(job, code);
       for (const root of roots) if (activeScans.get(pathKey(root)) === job) activeScans.delete(pathKey(root));
-      app.log.info({ roots, code, signal, cancelled: job.cancelRequested }, "Collector process exited");
+      app.log.info({ jobId: job.id, code, signal, cancelled: job.cancelRequested }, "Collector process exited");
     });
     return reply.code(202).send({ started: true, jobId: job.id, roots, pid: child.pid || null });
   });
@@ -219,7 +239,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
           job.child.kill("SIGTERM");
         }
       } catch (error) {
-        request.log.warn({ err: error }, "Could not send graceful scan cancellation");
+        request.log.warn({ code: error.code, jobId: job.id }, "Could not send graceful scan cancellation");
         try { job.child.kill("SIGTERM"); } catch {}
       }
     }
@@ -347,7 +367,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       for (const root of job.roots) {
         if (activeScans.get(pathKey(root)) === job) activeScans.delete(pathKey(root));
       }
-      if (!exited) app.log.error({ roots: job.roots }, "Collector did not exit before database shutdown");
+      if (!exited) app.log.error({ jobId: job.id }, "Collector did not exit before database shutdown");
     }
   });
 
@@ -355,29 +375,35 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     const body = request.body ?? {};
     const phase = String(body.phase || "").toLowerCase();
     const root = typeof body.root === "string" ? body.root.trim() : "";
-    const scanId = typeof body.scanId === "string" && body.scanId.trim() ? body.scanId.trim() : randomUUID();
+    const scanId = body.scanId;
 
     if (!root || root.length > maxTextLength) return reply.code(400).send({ error: "A valid scan root is required." });
+    const job = activeScans.get(pathKey(root));
+    if (!job || !job.scanIds.has(root) || job.scanIds.get(root) !== scanId ||
+        !matchesLocalCredential(request.headers?.["x-disklens-job-token"], job.token)) {
+      return reply.code(401).send({ error: "A valid scan job credential is required." });
+    }
+    if (job.cancelRequested && phase !== "abort") return reply.code(409).send({ error: "Scan is cancelling." });
+    const findRun = () => db.prepare("SELECT scan_id, root, status FROM scan_runs WHERE scan_id = ?").get(scanId);
+    const run = findRun();
 
     if (phase === "start") {
       const previousItemCount = Number(db.prepare("SELECT COUNT(*) AS count FROM items WHERE root = ?").get(root)?.count) || 0;
-      const stale = db.prepare("SELECT scan_id FROM scan_runs WHERE root = ? AND status = 'running'").all(root);
-      const cleanupStale = db.transaction((rows) => {
-        for (const row of rows) {
-          db.prepare("DELETE FROM staged_items WHERE scan_id = ?").run(row.scan_id);
-          db.prepare("UPDATE scan_runs SET status = 'interrupted' WHERE scan_id = ?").run(row.scan_id);
-        }
-      });
-      cleanupStale(stale);
-      try { startRun.run(scanId, root, new Date().toISOString()); }
-      catch (error) {
-        request.log.error(error);
-        return reply.code(409).send({ error: "Could not start this scan session." });
-      }
+      if (run && run.status !== "running") return reply.code(409).send({ error: "Scan session is already closed." });
+      if (!run) startRun.run(scanId, root, new Date().toISOString());
       return { scanId, status: "running", previousItemCount };
     }
+    if (phase === "drive") {
+      const drive = body.drive;
+      if (!drive || typeof drive !== "object") return reply.code(400).send({ error: "Invalid drive metadata." });
+      const driveRoot = path.parse(root).root;
+      const allowedRoots = [root, driveRoot, driveRoot.replace(/[\\/]$/, "")];
+      if (!allowedRoots.includes(drive.root)) return reply.code(400).send({ error: "Invalid drive root." });
+      upsertDrive(db, drive);
+      return { ok: true };
+    }
 
-    const run = db.prepare("SELECT scan_id, root, status FROM scan_runs WHERE scan_id = ?").get(scanId);
+    if (run?.status === "completed" && phase === "complete") return { scanId, status: "completed" };
     if (!run || run.root !== root || run.status !== "running") {
       return reply.code(409).send({ error: "Scan session is missing or no longer active." });
     }
@@ -395,7 +421,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     if (phase === "access") {
       const itemPath = typeof body.path === "string" ? body.path : "";
       const accessStatus = String(body.accessStatus || "");
-      if (!itemPath || itemPath.length > maxTextLength || !["denied", "metadata-unavailable"].includes(accessStatus)) {
+      if (!isScanDescendant(root, itemPath) || itemPath.length > maxTextLength || !["denied", "metadata-unavailable"].includes(accessStatus)) {
         return reply.code(400).send({ error: "A valid inaccessible directory record is required." });
       }
       const result = db.prepare(`
@@ -409,20 +435,41 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     if (phase === "batch") {
       const items = body.items;
       if (!Array.isArray(items) || items.length > maxBatchSize) return reply.code(400).send({ error: `items must contain between 0 and ${maxBatchSize} rows.` });
+      const keys = new Set();
+      const parents = new Set();
       for (const item of items) {
         if (!item || typeof item.path !== "string" || typeof item.name !== "string" || !allowedTypes.has(item.type)) {
           return reply.code(400).send({ error: "Each scan item must include path, name, and a supported type." });
         }
         if (item.path.length > maxTextLength || item.name.length > 4096) return reply.code(400).send({ error: "A scan item path or name is too long." });
+        if (!isScanDescendant(root, item.path) || path.basename(item.path) !== item.name ||
+            !Number.isSafeInteger(item.size) || item.size < 0 || keys.has(pathKey(item.path))) {
+          return reply.code(400).send({ error: "Invalid or duplicate scan item." });
+        }
+        keys.add(pathKey(item.path));
+        parents.add(path.dirname(item.path));
       }
+      try {
+        for (const parent of parents) {
+          if (pathKey(await fs.realpath(parent)) !== pathKey(parent)) throw new Error("Alias");
+        }
+      } catch {
+        return reply.code(409).send({ error: "A scan location changed or is no longer accessible. Scan it again." });
+      }
+      if (activeScans.get(pathKey(root)) !== job || job.cancelRequested || findRun()?.status !== "running") {
+        return reply.code(409).send({ error: "Scan session is no longer active." });
+      }
+      const clearStaged = db.prepare("DELETE FROM staged_items WHERE scan_id = ? AND root = ? AND path = ?");
       const insertBatch = db.transaction((rows) => {
         for (const item of rows) {
+          clearStaged.run(scanId, root, item.path);
           insertStaged.run(
             scanId, root, item.path, item.name, item.type, Math.max(0, Number(item.size) || 0),
             typeof item.createdAt === "string" ? item.createdAt.slice(0, 64) : "",
             typeof item.modifiedAt === "string" ? item.modifiedAt.slice(0, 64) : "",
             typeof item.accessStatus === "string" ? item.accessStatus.slice(0, 64) : "accessible",
             typeof item.errorCode === "string" ? item.errorCode.slice(0, 128) : null,
+            typeof item.fileIdentity === "string" && /^\d{1,20}:[1-9]\d{0,19}$/.test(item.fileIdentity) ? item.fileIdentity : null,
           );
         }
       });
@@ -439,14 +486,14 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         if (!hasInaccessibleEntries) {
           const fingerprintHash = createHash("sha256");
           const fingerprintRows = db.prepare(`
-            SELECT path, name, type, size, created_at, modified_at
+            SELECT path, name, type, size, created_at, modified_at, file_identity
             FROM staged_items WHERE scan_id = ? AND root = ? ORDER BY path COLLATE BINARY
           `).iterate(scanId, root);
           for (const item of fingerprintRows) {
             // JSON array framing preserves field boundaries and escapes arbitrary
             // path characters; the digest never contains the indexed paths.
             fingerprintHash.update(JSON.stringify([
-              item.path, item.name, item.type, item.size, item.created_at, item.modified_at,
+              item.path, item.name, item.type, item.size, item.created_at, item.modified_at, item.file_identity,
             ]));
             fingerprintHash.update("\n");
           }
@@ -474,12 +521,12 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
             COALESCE(SUM(CASE WHEN old.id IS NOT NULL AND (
               old.name IS NOT current.name OR old.type IS NOT current.type OR old.size IS NOT current.size
               OR old.created_at IS NOT current.created_at OR old.modified_at IS NOT current.modified_at
-              OR old.access_status IS NOT current.access_status OR old.error_code IS NOT current.error_code
+              OR old.access_status IS NOT current.access_status OR old.error_code IS NOT current.error_code OR old.file_identity IS NOT current.file_identity
             ) THEN 1 ELSE 0 END), 0) AS changedCount,
             COALESCE(SUM(CASE WHEN old.id IS NOT NULL AND NOT (
               old.name IS NOT current.name OR old.type IS NOT current.type OR old.size IS NOT current.size
               OR old.created_at IS NOT current.created_at OR old.modified_at IS NOT current.modified_at
-              OR old.access_status IS NOT current.access_status OR old.error_code IS NOT current.error_code
+              OR old.access_status IS NOT current.access_status OR old.error_code IS NOT current.error_code OR old.file_identity IS NOT current.file_identity
             ) THEN 1 ELSE 0 END), 0) AS unchangedCount
           FROM staged_items AS current
           LEFT JOIN items AS old ON old.root = current.root AND old.path = current.path
@@ -532,19 +579,20 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
             created_at = (SELECT current.created_at FROM staged_items AS current WHERE current.scan_id = ? AND current.root = items.root AND current.path = items.path),
             modified_at = (SELECT current.modified_at FROM staged_items AS current WHERE current.scan_id = ? AND current.root = items.root AND current.path = items.path),
             access_status = (SELECT current.access_status FROM staged_items AS current WHERE current.scan_id = ? AND current.root = items.root AND current.path = items.path),
-            error_code = (SELECT current.error_code FROM staged_items AS current WHERE current.scan_id = ? AND current.root = items.root AND current.path = items.path)
+            error_code = (SELECT current.error_code FROM staged_items AS current WHERE current.scan_id = ? AND current.root = items.root AND current.path = items.path),
+            file_identity = (SELECT current.file_identity FROM staged_items AS current WHERE current.scan_id = ? AND current.root = items.root AND current.path = items.path)
           WHERE items.root = ? AND EXISTS (
             SELECT 1 FROM staged_items AS current
             WHERE current.scan_id = ? AND current.root = items.root AND current.path = items.path
               AND (items.name IS NOT current.name OR items.type IS NOT current.type OR items.size IS NOT current.size
                 OR items.created_at IS NOT current.created_at OR items.modified_at IS NOT current.modified_at
-                OR items.access_status IS NOT current.access_status OR items.error_code IS NOT current.error_code)
+                OR items.access_status IS NOT current.access_status OR items.error_code IS NOT current.error_code OR items.file_identity IS NOT current.file_identity)
           )
-          `).run(scanId, scanId, scanId, scanId, scanId, scanId, scanId, scanId, root, scanId);
+          `).run(scanId, scanId, scanId, scanId, scanId, scanId, scanId, scanId, scanId, root, scanId);
 
           db.prepare(`
-          INSERT INTO items (scan_id, root, path, name, type, size, created_at, modified_at, access_status, error_code)
-          SELECT scan_id, root, path, name, type, size, created_at, modified_at, access_status, error_code
+          INSERT INTO items (scan_id, root, path, name, type, size, created_at, modified_at, access_status, error_code, file_identity)
+          SELECT scan_id, root, path, name, type, size, created_at, modified_at, access_status, error_code, file_identity
           FROM staged_items AS fresh WHERE fresh.scan_id = ?
             AND NOT EXISTS (SELECT 1 FROM items WHERE items.root = fresh.root AND items.path = fresh.path)
           `).run(scanId);
@@ -582,4 +630,5 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
 
     return reply.code(400).send({ error: "phase must be start, progress, access, batch, complete, or abort." });
   });
+  return { isBusy: () => activeScans.size > 0, clearHistory() { indexRevision += 1; recentScanOutcomes.clear(); } };
 }

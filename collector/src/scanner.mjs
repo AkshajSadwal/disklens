@@ -78,13 +78,12 @@ export async function countRootEntries({ root, signal, onProgress, directoryQueu
   }
 }
 
-export async function scanRoot({ root, server, stats, signal, directoryQueueLimit = 1024, lstat = fs.lstat }) {
+export async function scanRoot({ root, server, stats, signal, directoryQueueLimit = 1024, lstat = fs.lstat, scanId = crypto.randomUUID() }) {
   const rootStat = await fs.lstat(root);
   if (rootStat.isSymbolicLink()) throw new Error(`Scan target cannot be a symbolic link: ${root}`);
   if (!rootStat.isDirectory()) throw new Error(`Scan target must be a directory: ${root}`);
   throwIfAborted(signal);
 
-  const scanId = crypto.randomUUID();
   const started = await startScan({ server, root, scanId, signal });
   const previousItemCount = Math.max(0, Math.floor(Number(started?.previousItemCount) || 0));
   const usePreviousEstimate = previousItemCount > 0;
@@ -156,7 +155,7 @@ export async function scanRoot({ root, server, stats, signal, directoryQueueLimi
           if (isPrivacyExcluded(entry.name, entry.isDirectory())) return { entry, excluded: true };
           const fullPath = path.join(directory, entry.name);
           try {
-            return { entry, fullPath, stat: await lstat(fullPath) };
+            return { entry, fullPath, stat: await lstat(fullPath, { bigint: true }) };
           } catch (error) {
             return { entry, fullPath, stat: null, errorCode: error.code || "UNKNOWN_ERROR" };
           }
@@ -184,6 +183,7 @@ export async function scanRoot({ root, server, stats, signal, directoryQueueLimi
             size: Number(stat?.size) || 0,
             createdAt: stat?.birthtime?.toISOString?.() || "",
             modifiedAt: stat?.mtime?.toISOString?.() || "",
+            fileIdentity: stat?.ino ? `${stat.dev}:${stat.ino}` : null,
             accessStatus,
             errorCode,
           });

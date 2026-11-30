@@ -7,7 +7,9 @@ async function postJson({ server, route, body, signal, retries = 3 }) {
     try {
       const response = await fetch(`${server}${route}`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json",
+          "x-disklens-job-token": process.env.DISKLENS_COLLECTOR_TOKEN || "" },
+        redirect: "error",
         body: JSON.stringify(body),
         signal,
       });
@@ -61,6 +63,6 @@ export async function abortScan({ server, root, scanId }) {
   return postJson({ server, route: "/api/scans", body: { phase: "abort", root, scanId }, retries: 1 });
 }
 
-export async function uploadDriveMetadata({ server, drive, signal }) {
-  return postJson({ server, route: "/api/drives", body: drive, signal, retries: 2 });
+export async function uploadDriveMetadata({ server, root, scanId, drive, signal }) {
+  return postJson({ server, route: "/api/scans", body: { phase: "drive", root, scanId, drive }, signal, retries: 2 });
 }

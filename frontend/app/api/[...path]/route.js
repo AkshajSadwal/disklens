@@ -1,13 +1,11 @@
-import { buildLocalApiTarget, isTrustedLocalProxyRequest } from "../../../lib/localApiProxy.mjs";
+import { buildLocalApiTarget, isAuthenticatedLocalProxyRequest } from "../../../lib/localApiProxy.mjs";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-const METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"];
-
 async function proxy(request, context) {
-  if (!isTrustedLocalProxyRequest(request)) {
-    return Response.json({ error: "Untrusted local request origin." }, { status: 403 });
+  if (!isAuthenticatedLocalProxyRequest(request, process.env.PORT || 3000, process.env.DISKLENS_BROWSER_TOKEN)) {
+    return Response.json({ error: "Open DiskLens from its launcher." }, { status: 403 });
   }
 
   try {
@@ -18,6 +16,8 @@ async function proxy(request, context) {
       process.env.DISKLENS_API_ORIGIN || "http://127.0.0.1:4000",
     );
     const headers = new Headers();
+    headers.set("x-disklens-token", process.env.DISKLENS_API_TOKEN || "");
+    headers.set("x-disklens-session", request.headers.get("x-disklens-session"));
     for (const name of ["accept", "content-type", "if-none-match"]) {
       const value = request.headers.get(name);
       if (value) headers.set(name, value);

@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { API } from "../../lib/api";
+import { API, fetchLocalApi } from "../../lib/api";
 
 const defaults = {
   provider: "local-rules",
@@ -17,6 +17,8 @@ const defaults = {
 export default function AISettingsPanel() {
   const [settings, setSettings] = useState(defaults);
   const [apiKey, setApiKey] = useState("");
+  const [trustEndpoint, setTrustEndpoint] = useState(false);
+  const [useWithoutKey, setUseWithoutKey] = useState(false);
   const [localEncryptionPassphrase, setLocalEncryptionPassphrase] = useState("");
   const [unlockPassphrase, setUnlockPassphrase] = useState("");
   const [loading, setLoading] = useState(true);
@@ -27,7 +29,7 @@ export default function AISettingsPanel() {
   async function loadSettings() {
     setLoading(true);
     try {
-      const response = await fetch(`${API}/api/ai/settings`);
+      const response = await fetchLocalApi(`${API}/api/ai/settings`);
       const data = await response.json().catch(() => null);
       if (!response.ok) throw new Error(data?.error || "Could not load AI settings.");
       setSettings({ ...defaults, ...data });
@@ -41,11 +43,19 @@ export default function AISettingsPanel() {
   useEffect(() => { loadSettings(); }, []);
 
   function update(field, value) {
-    setSettings((current) => ({ ...current, [field]: value }));
+    setSettings((current) => field === "provider"
+      ? { ...current, provider: value, endpoint: "", keyConfigured: false, keyUnlocked: false,
+        credentialStorage: "none", endpointNeedsApproval: false, credentialNeedsReview: false }
+      : { ...current, [field]: value });
+    if (field === "provider" || field === "endpoint") {
+      setApiKey("");
+      setTrustEndpoint(false);
+      setUseWithoutKey(false);
+    }
   }
 
   async function submitJson(url, method, body) {
-    const response = await fetch(`${API}${url}`, {
+    const response = await fetchLocalApi(`${API}${url}`, {
       method,
       headers: { "content-type": "application/json" },
       body: body ? JSON.stringify(body) : undefined,
@@ -62,10 +72,12 @@ export default function AISettingsPanel() {
   async function save() {
     setBusy("save"); setError(""); setMessage("");
     try {
-      const saved = await submitJson("/api/ai/settings", "PUT", { ...settings, apiKey, localEncryptionPassphrase });
+      const saved = await submitJson("/api/ai/settings", "PUT", { ...settings, apiKey, localEncryptionPassphrase, trustEndpoint, useWithoutKey });
       setSettings({ ...defaults, ...saved });
       setApiKey("");
       setLocalEncryptionPassphrase("");
+      setTrustEndpoint(false);
+      setUseWithoutKey(false);
       setMessage(saved.credentialStorage === "encrypted-local"
         ? "Configuration saved with a locally encrypted credential. Unlock it again after a server restart or after 15 minutes."
         : "Configuration saved. The key remains in the operating system credential store or protected environment.");
@@ -91,7 +103,7 @@ export default function AISettingsPanel() {
     setBusy("test"); setError(""); setMessage("");
     try {
       const result = await submitJson("/api/ai/settings/test", "POST", {
-        provider: settings.provider, endpoint: settings.endpoint, apiKey,
+        provider: settings.provider, endpoint: settings.endpoint, apiKey, trustEndpoint, useWithoutKey,
       });
       setMessage(result.message);
     } catch (err) { setError(err.message); }
@@ -150,15 +162,28 @@ export default function AISettingsPanel() {
                 <button type="button" onClick={unlock} disabled={Boolean(busy) || !unlockPassphrase}>{busy === "unlock" ? "Unlocking…" : "Unlock"}</button>
               </div>
             </div>}
-            {(settings.provider === "compatible" || settings.provider === "openai" || settings.provider === "azure-openai") && <label className="dl-settings-field">
-              <span>{settings.provider === "compatible" ? "Base URL" : settings.provider === "azure-openai" ? "Azure OpenAI endpoint" : "Custom endpoint (optional)"}</span>
-              <input value={settings.endpoint} onChange={(event) => update("endpoint", event.target.value)} placeholder={settings.provider === "compatible" ? "http://localhost:11434/v1" : settings.provider === "azure-openai" ? "https://your-resource.openai.azure.com" : "https://api.openai.com/v1"} autoComplete="url" />
-              {settings.provider === "azure-openai" && <small>Uses Azure OpenAI v1. The v1 API infers its version; no api-version query is needed.</small>}
-            </label>}
             <label className="dl-settings-field">
-              <span>API key {settings.keyConfigured ? "(leave blank to keep saved key)" : ""}</span>
+              <span>{settings.provider === "compatible" ? "Base URL" : settings.provider === "azure-openai" ? "Azure OpenAI endpoint" : "Custom endpoint (optional)"}</span>
+              <input value={settings.endpoint} onChange={(event) => update("endpoint", event.target.value)} placeholder={settings.provider === "compatible" ? "http://localhost:11434/v1" : settings.provider === "azure-openai" ? "https://your-resource.openai.azure.com" : settings.provider === "anthropic" ? "https://api.anthropic.com/v1" : "https://api.openai.com/v1"} autoComplete="url" />
+              {settings.provider === "azure-openai" && <small>Uses Azure OpenAI v1. The v1 API infers its version; no api-version query is needed.</small>}
+            </label>
+            {settings.endpoint.trim() && <label className="dl-settings-toggle">
+              <input type="checkbox" checked={trustEndpoint} onChange={(event) => setTrustEndpoint(event.target.checked)} />
+              <span>I trust this exact endpoint for provider credentials and requests.</span>
+            </label>}
+            {settings.endpointNeedsApproval && <p className="dl-settings-note">Review and confirm the saved destination before using it.</p>}
+            {settings.credentialNeedsReview && <p className="dl-settings-note">Re-enter the provider credential to associate it with the current destination.</p>}
+            <label className="dl-settings-field">
+              <span>API key {settings.keyConfigured ? "(existing key applies to its saved destination)" : ""}</span>
               <input type="password" value={apiKey} onChange={(event) => setApiKey(event.target.value)} autoComplete="new-password" placeholder={settings.keyConfigured ? "Saved securely" : "Paste provider key"} />
             </label>
+            {settings.provider === "compatible" && <label className="dl-settings-toggle">
+              <input type="checkbox" checked={useWithoutKey} onChange={(event) => {
+                setUseWithoutKey(event.target.checked);
+                if (event.target.checked) setApiKey("");
+              }} />
+              <span>Use this compatible endpoint without an API key.</span>
+            </label>}
           </>}
 
           <div className="dl-settings-row">

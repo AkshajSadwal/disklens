@@ -5,6 +5,7 @@ import { getDriveMetadata } from "./driveMetadata.mjs";
 import { scanRoot } from "./scanner.mjs";
 import { uploadDriveMetadata } from "./uploader.mjs";
 import { bindCancellationInput } from "./control.mjs";
+import { requestManagedScan } from "./managedScan.mjs";
 import { requireSupportedNodeRuntime } from "../../shared/nodeRuntime.mjs";
 
 requireSupportedNodeRuntime("DiskLens collector");
@@ -16,6 +17,21 @@ if (roots.length === 0) {
 }
 
 const controller = new AbortController();
+if (!process.env.DISKLENS_COLLECTOR_TOKEN) {
+  process.once("SIGINT", () => controller.abort());
+  try {
+    await requestManagedScan({ server: SERVER, token: process.env.DISKLENS_API_TOKEN, roots: roots.map((root) => path.resolve(root)),
+      signal: controller.signal, onProgress: (scan) => {
+        if (scan.status === "completed") console.log(`Indexed ${scan.itemCount} entries in ${scan.root}.`);
+      } });
+  } catch (error) {
+    console.error(error.message);
+    process.exitCode = controller.signal.aborted ? 130 : 1;
+  }
+  process.exit(process.exitCode || 0);
+}
+const scanIds = JSON.parse(process.env.DISKLENS_COLLECTOR_SCAN_IDS || "[]");
+if (scanIds.length !== roots.length) throw new Error("Invalid collector job.");
 let interrupted = false;
 function requestCancellation() {
   if (interrupted) return;
@@ -73,15 +89,16 @@ const stats = {
 };
 
 const startedAt = Date.now();
-for (const inputRoot of roots) {
+for (const [index, inputRoot] of roots.entries()) {
   if (interrupted) break;
   const root = path.resolve(inputRoot);
+  const scanId = scanIds[index];
   try {
     console.log(`DISKLENS_SCAN_START:${JSON.stringify(root)}`);
     const drive = await getDriveMetadata(root, { signal: controller.signal });
     console.log(`\n${drive.root} → ${drive.volumeName || "Local Disk"}`);
     console.log(`Capacity: ${drive.totalBytes} bytes | Free: ${drive.freeBytes} bytes | Filesystem: ${drive.fileSystem}`);
-    await uploadDriveMetadata({ server: SERVER, drive, signal: controller.signal }).catch((error) => {
+    await uploadDriveMetadata({ server: SERVER, root, scanId, drive, signal: controller.signal }).catch((error) => {
       console.warn(`Could not upload drive metadata: ${error.message}`);
     });
   } catch (error) {
@@ -89,7 +106,7 @@ for (const inputRoot of roots) {
   }
 
   try {
-    await scanRoot({ root, server: SERVER, stats, signal: controller.signal });
+    await scanRoot({ root, server: SERVER, stats, signal: controller.signal, scanId });
     console.log(`DISKLENS_SCAN_COMPLETE:${JSON.stringify(root)}`);
     if (process.stdout.isTTY) process.stdout.write("\n");
   } catch (error) {

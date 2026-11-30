@@ -3,7 +3,7 @@ import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
 
-function upsertDrive(db, drive) {
+export function upsertDrive(db, drive) {
   const totalBytes = Number(drive?.totalBytes);
   if (!drive?.root || !Number.isFinite(totalBytes) || totalBytes <= 0) return;
 

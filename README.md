@@ -37,6 +37,8 @@ sh installers/linux/install.sh
 
 This copies the project into `~/.local/opt/DiskLens` and creates a desktop entry. Open DiskLens from the application menu. A desktop environment and `xdg-open` are needed for automatic browser opening; otherwise the launcher prints the local URL.
 
+The launcher uses an installed Node.js 22 or later when available. Otherwise it downloads Node.js 24.22.3 for Linux x64 or ARM64, checks the archive against a pinned SHA-256 digest, and caches it for offline reuse. Installing dependencies for the first time needs registry access or a populated npm cache. Folder selection uses `zenity` or `kdialog`, with a terminal prompt available on a headless system.
+
 ### macOS (Intel and Apple Silicon)
 
 From the extracted project folder, run:
@@ -73,11 +75,15 @@ AZURE_OPENAI_DEPLOYMENT=
 AZURE_OPENAI_REASONING_EFFORT=high
 ```
 
-Keep `server/.env` private. Do not commit or share it. Hosted AI calls occur only when an AI analysis action is invoked and a provider is configured. Before hosted storage or file analysis, DiskLens shows the exact JSON request body (without authorization headers), provider/model, output cap, and an approximate token count. Hosted file analysis omits full paths, file names, content, and hashes. Review the preview, privacy notes, and your provider's billing terms before sending. API usage can incur charges.
+Keep `server/.env` private. Every hosted file, top-storage, and selected-target analysis requires a one-use preview valid for five minutes. DiskLens shows the exact JSON request body, destination URL, provider and model without authorization headers. The server sends those same bytes only after confirmation. A change to the destination, model, or credential requires a fresh preview. Local analysis runs offline.
+
+Saved keys apply only to the provider and base URL, including its path. Re-enter a key saved before destination binding was introduced. Explicitly confirm custom endpoints. Public endpoints use HTTPS and must resolve only to public addresses. A deliberately configured loopback gateway may use HTTP. Provider redirects are refused. The connection test sends the scoped credential to the destination's model-list endpoint without sending indexed data.
+
+Hosted file analysis omits full paths, filenames, file contents, and hashes. Storage summaries can contain sensitive program names, publishers, and other metadata. Pattern-based exclusions and redaction are best effort, so review the exact preview before sending. Provider billing may apply. Analysis cannot establish that a file is malware-free or safe to delete, and it cannot authorize deletion.
 
 ## Updates
 
-Settings shows the installed version and includes a manual **Check for updates** action. It contacts the GitHub Releases API only when pressed. DiskLens does not download or install updates automatically; review release assets and instructions on the linked release page.
+Settings shows the installed version and includes a manual **Check for updates** action. It contacts the GitHub Releases API only when pressed and shares standard connection information such as your IP address. DiskLens does not download or install updates automatically. Local browsing is available offline.
 
 ## Data locations
 
@@ -87,7 +93,9 @@ DiskLens keeps its SQLite index and launcher state in the current user's applica
 - macOS: `~/Library/Application Support/DiskLens`
 - Linux: `$XDG_DATA_HOME/DiskLens`, or `~/.local/share/DiskLens`
 
-An existing `server/disklens.db` from an earlier source-run installation is copied to this location at launch when no user data database exists. The database schema is migrated automatically. A copy of the database is not added to this ZIP.
+An existing `server/disklens.db` from an earlier source-run installation is copied to this location at launch when no user data database exists. The database schema is migrated automatically.
+
+DiskLens stores file names, paths, sizes, timestamps, stored drive information, and scan and cleanup history in this database. The index is readable by anyone with OS permission to access the database. **Settings → Clear local index and history** clears those records after confirmation, keeping unresolved cleanup records, source files, user settings, and credentials. Re-scan to rebuild the index. This control cannot erase earlier database copies, backups, or data already sent to a provider.
 
 ## Developer / source launch
 
@@ -103,13 +111,15 @@ The launcher installs dependencies from the lockfiles on first run. Stop both se
 node collector/src/index.mjs "/absolute/path/to/scan"
 ```
 
-To create a versioned source archive locally, run `node scripts/package-source.mjs --out <directory>`. The output directory must be outside the project tree. The release workflow builds and tests the app, checks that a pushed `vX.Y.Z` tag matches the server package version, and uploads a source archive as a workflow artifact. The archive excludes local databases, `.env` files other than `.env.example`, credentials, dependencies, and build caches. It is not a signed native installer.
+To create a versioned source archive from a Git checkout, run `node scripts/package-source.mjs --out <directory>`. The output directory must be outside the project tree. The release workflow builds and tests the app, checks that a pushed `vX.Y.Z` tag matches the server package version, and uploads a source archive as a workflow artifact. The archive includes only tracked source files and excludes local databases, `.env` files other than `.env.example`, credentials, dependencies, and build caches. It is not a signed native installer.
 
-The server defaults to port 4000 and the frontend to port 3000 when launched directly; `scripts/launch.mjs` selects free ports and passes them to both services. Both bind to loopback (`127.0.0.1`); they are not exposed to the LAN by default. The API accepts browser requests only from the exact `DISKLENS_WEB_ORIGIN` used by the launched UI (default `http://127.0.0.1:3000`). When running the services separately, set it to the frontend's exact origin; local scripts without an `Origin` header remain supported.
+The server defaults to port 4000 and the frontend to port 3000. The launcher selects free loopback ports and opens an authenticated browser tab. Reload that tab to keep the session. To open another tab, run the launcher again. The API also checks the exact configured `DISKLENS_WEB_ORIGIN` when a browser Origin is present.
+
+For direct development use separate random 64-character lowercase hex values for `DISKLENS_API_TOKEN` and `DISKLENS_BROWSER_TOKEN`. Set the API token in both processes and the browser token only in the frontend process. Set the matching ports and origin variables. Open the local UI with the temporary navigation fragment `#disklens-session=<browser-token>`. The UI clears the fragment after reading it. Keep the tokens out of source, shell arguments and logs. Direct local scripts authenticate with the `x-disklens-token` header. The collector CLI reads `DISKLENS_API_TOKEN` and asks the running API to start the scan.
 
 ## Configuration reference
 
-The root `.env.example` and `server/.env.example` contain empty optional AI key fields and local service defaults. `frontend/.env.example` contains the local API URL template. The launcher creates `server/.env` only if it does not already exist. `DISKLENS_PORT` and `NEXT_PUBLIC_DISKLENS_API` are set by the launcher when it chooses dynamic ports.
+The root `.env.example` and `server/.env.example` contain empty optional AI key fields and local service defaults. The launcher creates `server/.env` if it is missing and passes the chosen ports and launch credentials directly to the child processes.
 
 ## Safety and limitations
 
@@ -117,9 +127,10 @@ The root `.env.example` and `server/.env.example` contain empty optional AI key 
 - Credential stores and private-key files are excluded by name/location/extension rules. These rules reduce unnecessary collection but cannot guarantee recognition of every secret file.
 - File analysis reads bounded evidence for the selected file only. When a hosted provider is configured, that evidence may be sent to the provider.
 - Directory symlinks are not followed. The collector does not elevate privileges to bypass access controls.
-- Delete operations are separate from scanning. The existing confirmation UI remains required; recycle/trash is preferred, and permanent deletion must be explicitly selected. Filesystem roots and common OS directories are protected. File deletions are refused when size or modification time changed since indexing. Confirmed cleanup outcomes are recorded in a local action history. An OS trash utility is required for trash-based deletion on Linux.
-- Runtime bootstrap and source installers are provided, not signed native packages. This ZIP does not contain a Windows MSI/EXE installer, Linux DEB/RPM/AppImage, or signed/notarized macOS DMG. Those require native build and signing environments.
-- Run backend tests with `npm test` from `server/`; the CI workflow runs them on Windows, Linux, and macOS. TEST_REPORT.md records checks from an earlier source update and does not validate this cleanup candidate. Native installers and OS integrations still require target-platform verification; see docs/RELEASE_SMOKE_TEST.md.
+- Deletion requires fresh server confirmation for the exact selection and a Windows activity check at execution. Permanent deletion supports indexed regular files and complete indexed folder trees on supported local Windows volumes, with up to 100 filesystem objects per confirmation. DiskLens checks every descendant, refuses links and unindexed or unreadable entries, then deletes the reviewed objects by handle. Changes during removal can leave a partially removed tree. Review cleanup history and rescan before retrying. Rescan older indexes to collect filesystem identities.
+- Windows Recycle Bin and Linux and macOS deletion modes are currently unavailable. The existing Trash interfaces take a path, so they cannot act on DiskLens’s already verified file handle. A replacement at that path could be moved after verification. Linux and macOS also lack DiskLens’s Windows activity check. DiskLens never falls back to permanent deletion from a Trash request.
+- The source archive contains bootstrap and install scripts. Published Windows installers for v1.0.0 and v1.1.0 are unsigned. Linux native packages and signed or notarized macOS packages are unavailable.
+- Run backend tests with `npm test` from `server/`. The CI workflow runs them on Windows, Linux, and macOS. TEST_REPORT.md records historical checks. See [the release checklist](docs/RELEASE_SMOKE_TEST.md) for target-platform verification.
 ## Documentation
 
 - docs/ROADMAP.md — project roadmap and phase exit criteria.

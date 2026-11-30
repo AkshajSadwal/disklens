@@ -25,22 +25,30 @@ test("advisor preview is sanitized, has no provider call, and sends its one-use 
   const oldName = "private-file-name.txt";
   const filePath = path.join(root, oldName);
   await fs.writeFile(filePath, "private file content that must not appear in the hosted preview");
-  const insert = db.prepare("INSERT INTO items (scan_id, root, path, name, type, size, created_at, modified_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
-  insert.run("fixture", root, filePath, oldName, "file", 4096, "2026-01-01T00:00:00.000Z", "2026-01-01T00:00:00.000Z");
+  const metadata = await fs.lstat(filePath, { bigint: true });
+  const insert = db.prepare("INSERT INTO items (scan_id, root, path, name, type, size, created_at, modified_at, file_identity) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)");
+  insert.run("fixture", root, filePath, oldName, "file", Number(metadata.size), metadata.birthtime.toISOString(), metadata.mtime.toISOString(), `${metadata.dev}:${metadata.ino}`);
 
   const routes = new Map();
+  const calls = [];
+  let clock = Date.now();
   const app = {
     get: (route, handler) => routes.set(`GET ${route}`, handler),
     post: (route, handler) => routes.set(`POST ${route}`, handler),
     put: (route, handler) => routes.set(`PUT ${route}`, handler),
     delete: (route, handler) => routes.set(`DELETE ${route}`, handler),
   };
-  registerAIRoutes(app, db);
-  const invoke = async (route, body = {}, method = "POST") => {
+  registerAIRoutes(app, db, { now: () => clock, send: async (url, options) => {
+    calls.push({ url, ...options });
+    return { ok: true, status: 200, payload: { output_text: '{"summary":"fixture analysis"}' } };
+  } });
+  const invoke = async (route, body = {}, method = "POST", caller = "fixture-session") => {
     const fileMatch = /^\/api\/ai\/file\/(\d+)(\/preview)?$/.exec(route);
     const routeTemplate = fileMatch ? `/api/ai/file/:id${fileMatch[2] || ""}` : route;
     const reply = { statusCode: 200, code(value) { this.statusCode = value; return this; }, send(value) { this.payload = value; return value; } };
-    const payload = await routes.get(`${method} ${routeTemplate}`)({ body, params: fileMatch ? { id: fileMatch[1] } : {}, query: {}, log: { error() {}, warn() {} } }, reply);
+    const payload = await routes.get(`${method} ${routeTemplate}`)({ body, headers: {
+      "x-disklens-token": "fixture-api", "x-disklens-session": caller,
+    }, params: fileMatch ? { id: fileMatch[1] } : {}, query: {}, log: { error() {}, warn() {} } }, reply);
     return { statusCode: reply.statusCode, body: reply.payload || payload };
   };
 
@@ -76,6 +84,11 @@ test("advisor preview is sanitized, has no provider call, and sends its one-use 
   assert.equal(reused.statusCode, 410);
 
   db.prepare("UPDATE items SET name = ?, path = ? WHERE id = 1").run(oldName, filePath);
+  const outside = path.join(directory, "outside.txt");
+  await fs.writeFile(outside, "out of scope");
+  db.prepare("UPDATE items SET path = ? WHERE id = 1").run(outside);
+  assert.equal((await invoke("/api/ai/file/1/preview")).statusCode, 409);
+  db.prepare("UPDATE items SET path = ? WHERE id = 1").run(filePath);
   const filePreview = await invoke(`/api/ai/file/1/preview`);
   assert.equal(filePreview.statusCode, 200);
   const promptText = JSON.stringify({ messages: filePreview.body.messages, responseSchema: filePreview.body.responseSchema });
@@ -92,4 +105,57 @@ test("advisor preview is sanitized, has no provider call, and sends its one-use 
   assert.equal(changedSettings.statusCode, 200);
   const staleSend = await invoke("/api/ai/storage/top", { previewId: stalePreview.body.previewId });
   assert.equal(staleSend.statusCode, 409);
+  assert.equal(calls.length, 0);
+
+  process.env.OPENAI_API_KEY = "preview-fake-key";
+  await invoke("/api/ai/settings", {}, "DELETE");
+  const selections = [
+    ["/api/ai/file/1", {}],
+    ["/api/ai/storage/top", { include: { files: true } }],
+    ["/api/ai/storage/target", { type: "file", id: 1 }],
+  ];
+  for (const [route, selection] of selections) {
+    assert.equal((await invoke(route, selection)).statusCode, 428);
+    const before = calls.length;
+    const review = await invoke(`${route}/preview`, selection);
+    assert.equal(review.statusCode, 200, JSON.stringify(review.body));
+    assert.equal(review.body.destination, "https://api.openai.com/v1/responses");
+    assert.equal(calls.length, before);
+    const body = { previewId: review.body.previewId };
+    assert.equal((await invoke(route, body, "POST", "other-session")).statusCode, 410);
+    assert.equal((await invoke(route, { ...body, localOnly: true })).statusCode, 410);
+    const wrongMode = route === "/api/ai/file/1" ? "/api/ai/file/2" : "/api/ai/file/1";
+    assert.equal((await invoke(wrongMode, body)).statusCode, 410);
+    assert.equal(calls.length, before);
+    const submissions = await Promise.all([invoke(route, body), invoke(route, body)]);
+    assert.deepEqual(submissions.map(({ statusCode }) => statusCode).sort(), [200, 410]);
+    assert.equal(calls.length, before + 1);
+    assert.equal(calls.at(-1).url, review.body.destination);
+    assert.equal(calls.at(-1).body, JSON.stringify(review.body.requestBody));
+    assert.equal(Buffer.byteLength(calls.at(-1).body), review.body.inputBytes);
+    assert.equal(calls.at(-1).headers.authorization, "Bearer preview-fake-key");
+    if (route.endsWith("/top")) {
+      const { entities } = submissions.find((result) => result.statusCode === 200).body.snapshot;
+      assert.equal(entities.files.length, 1);
+      assert.deepEqual(entities.programs, []);
+      assert.deepEqual(entities.folders, []);
+    }
+  }
+
+  const [targetRoute, targetSelection] = selections[2];
+  const expired = await invoke(`${targetRoute}/preview`, targetSelection);
+  clock += 5 * 60_000;
+  assert.equal((await invoke(targetRoute, { previewId: expired.body.previewId })).statusCode, 410);
+  const beforeRotation = await invoke(`${targetRoute}/preview`, targetSelection);
+  process.env.OPENAI_API_KEY = "rotated-fake-key";
+  assert.equal((await invoke(targetRoute, { previewId: beforeRotation.body.previewId })).statusCode, 409);
+  const beforeEndpoint = await invoke(`${targetRoute}/preview`, targetSelection);
+  const saved = await invoke("/api/ai/settings", {
+    provider: "compatible", model: "mock", endpoint: "https://gateway.example/v1", trustEndpoint: true,
+  }, "PUT");
+  assert.equal(saved.statusCode, 200);
+  assert.equal((await invoke(targetRoute, { previewId: beforeEndpoint.body.previewId })).statusCode, 409);
+  const offline = await invoke(targetRoute, { ...targetSelection, localOnly: true });
+  assert.equal(offline.body.analysis.source, "local-rules");
+  assert.equal(calls.length, 3);
 });

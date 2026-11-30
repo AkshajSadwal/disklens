@@ -117,6 +117,13 @@ export function createDatabase(filename = process.env.DISKLENS_DB_PATH || "diskl
   })) {
     if (!itemColumns.has(column)) db.exec(`ALTER TABLE items ADD COLUMN ${column} ${definition}`);
   }
+  for (const table of ["items", "staged_items"]) {
+    const columns = new Set(db.pragma(`table_info(${table})`).map(({ name }) => name));
+    if (!columns.has("file_identity")) db.exec(`ALTER TABLE ${table} ADD COLUMN file_identity TEXT`);
+  }
+  const cleanupColumns = new Set(db.pragma("table_info(cleanup_actions)").map(({ name }) => name));
+  if (!cleanupColumns.has("file_identity")) db.exec("ALTER TABLE cleanup_actions ADD COLUMN file_identity TEXT");
+  if (!cleanupColumns.has("item_type")) db.exec("ALTER TABLE cleanup_actions ADD COLUMN item_type TEXT");
 
   // Upgrade databases created before progress tracking was added.
   const scanRunColumns = new Set(db.pragma("table_info(scan_runs)").map((column) => column.name));

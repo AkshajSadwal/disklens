@@ -9,16 +9,16 @@ const execFileAsync = promisify(execFile);
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const skippedDirectories = new Set([
   ".git", ".codex", ".next", ".turbo", ".cache", ".vercel", "node_modules",
-  "dist", "coverage", "target", "build", "out", "artifacts",
+  "dist", "coverage", "target", "build", "out", "artifacts", "tmp", "temp",
   ".ssh", ".aws", ".azure", ".gnupg", ".kube", ".docker",
 ]);
 const skippedFiles = new Set([
   "ai-key.dpapi", "ai-key.local.enc", "ai-settings.json", "launcher.lock",
-  ".netrc", ".npmrc", ".pypirc", ".git-credentials", "credentials.json",
+  ".envrc", ".netrc", ".npmrc", ".pypirc", ".git-credentials", "credentials.json",
   "token.json", "secrets.json", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
 ]);
 const skippedExtensions = new Set([
-  ".db", ".sqlite", ".sqlite3", ".pem", ".key", ".p12", ".pfx", ".ppk", ".kdbx",
+  ".db", ".sqlite", ".sqlite3", ".pem", ".key", ".p12", ".pfx", ".ppk", ".kdbx", ".log", ".tmp",
 ]);
 
 export function shouldIncludePackageEntry(relativePath, isDirectory) {
@@ -35,6 +35,17 @@ export function shouldIncludePackageEntry(relativePath, isDirectory) {
 }
 
 async function copySourceTree(sourceRoot, stageRoot) {
+  // Use the Git index to exclude local-only files regardless of their names.
+  const { stdout } = await execFileAsync("git", ["ls-files", "--cached", "-z"], {
+    cwd: sourceRoot, windowsHide: true, maxBuffer: 4 * 1024 * 1024,
+  });
+  const tracked = new Set(stdout.split("\0").filter(Boolean));
+  const directories = new Set();
+  for (const file of tracked) {
+    for (let parent = path.posix.dirname(file); parent !== "."; parent = path.posix.dirname(parent)) {
+      directories.add(parent);
+    }
+  }
   const copied = [];
   async function visit(sourceDirectory, relativeDirectory = "") {
     const entries = await fs.readdir(sourceDirectory, { withFileTypes: true });
@@ -43,10 +54,12 @@ async function copySourceTree(sourceRoot, stageRoot) {
       const sourcePath = path.join(sourceDirectory, entry.name);
       const destinationPath = path.join(stageRoot, relativePath);
       if (entry.isSymbolicLink() || !shouldIncludePackageEntry(relativePath, entry.isDirectory())) continue;
+      const gitPath = relativePath.split(path.sep).join("/");
       if (entry.isDirectory()) {
+        if (!directories.has(gitPath)) continue;
         await fs.mkdir(destinationPath, { recursive: true });
         await visit(sourcePath, relativePath);
-      } else if (entry.isFile()) {
+      } else if (entry.isFile() && tracked.has(gitPath)) {
         await fs.mkdir(path.dirname(destinationPath), { recursive: true });
         await fs.copyFile(sourcePath, destinationPath);
         copied.push(relativePath);
@@ -64,15 +77,15 @@ export async function createSourcePackage({ sourceRoot = root, outputDirectory, 
   const normalizedTag = String(tag || "").trim().replace(/^v/, "");
   if (normalizedTag && normalizedTag !== normalizedVersion) throw new Error(`Release tag ${tag} does not match package version ${normalizedVersion}.`);
 
-  const temporaryParent = await fs.mkdtemp(path.join(os.tmpdir(), "disklens-source-package-"));
-  const stageRoot = path.join(temporaryParent, `DiskLens-${normalizedVersion}`);
-  const temporaryArchive = path.join(temporaryParent, `DiskLens-${normalizedVersion}-source.tar.gz`);
   const finalDirectory = path.resolve(outputDirectory);
   const relativeOutput = path.relative(path.resolve(sourceRoot), finalDirectory);
   if (relativeOutput === "" || (!relativeOutput.startsWith(`..${path.sep}`) && relativeOutput !== ".." && !path.isAbsolute(relativeOutput))) {
     throw new Error("The output directory must be outside the project tree.");
   }
   const finalArchive = path.join(finalDirectory, `DiskLens-${normalizedVersion}-source.tar.gz`);
+  const temporaryParent = await fs.mkdtemp(path.join(os.tmpdir(), "disklens-source-package-"));
+  const stageRoot = path.join(temporaryParent, `DiskLens-${normalizedVersion}`);
+  const temporaryArchive = path.join(temporaryParent, `DiskLens-${normalizedVersion}-source.tar.gz`);
   try {
     await fs.mkdir(stageRoot, { recursive: true });
     const copied = await copySourceTree(path.resolve(sourceRoot), stageRoot);

@@ -3,6 +3,8 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { providerBase, requiresDestinationApproval, sendProviderRequest, validateProviderEndpoint } from "./providerTransport.mjs";
+export { validateProviderEndpoint } from "./providerTransport.mjs";
 
 const configDirectory = path.resolve(process.env.DISKLENS_CONFIG_DIR || defaultConfigDirectory());
 const settingsPath = path.join(configDirectory, "ai-settings.json");
@@ -125,6 +127,8 @@ async function readMetadata() {
       requestDay: data.requestDay || "",
       lastProvider: data.lastProvider || "",
       keyConfigured: Boolean(data.keyConfigured),
+      credentialBinding: data.credentialBinding || "",
+      approvedDestination: data.approvedDestination || "",
       credentialStorage: ["os", "encrypted-local", "environment"].includes(data.credentialStorage) ? data.credentialStorage : (data.keyConfigured ? "os" : "none"),
       keyUnlocked: data.credentialStorage === "encrypted-local" ? isFallbackUnlocked() : Boolean(data.keyConfigured),
     };
@@ -138,16 +142,20 @@ function clamp(value, fallback, min, max) {
   return Number.isFinite(number) ? Math.min(max, Math.max(min, Math.floor(number))) : fallback;
 }
 
+function exclusiveSettings(task) {
+  const result = metadataUpdateQueue.then(task);
+  metadataUpdateQueue = result.catch(() => {});
+  return result;
+}
+
 function updateMetadata(mutator) {
-  const result = metadataUpdateQueue.then(async () => {
+  return exclusiveSettings(async () => {
     const data = await readMetadata();
     if (!data) return undefined;
     const next = await mutator(data);
     if (next) await writeMetadata(next);
     return next;
   });
-  metadataUpdateQueue = result.catch(() => {});
-  return result;
 }
 
 async function writeMetadata(data) {
@@ -321,10 +329,18 @@ async function saveSecret(secret, localPassphrase = "") {
   }
 }
 
-async function readSecret() {
-  const metadata = await readMetadata();
-  if (metadata?.credentialStorage === "encrypted-local") return isFallbackUnlocked() ? unlockedFallbackSecret : "";
-  return readOsSecret();
+function secretForBinding(secret, binding) {
+  try {
+    const record = JSON.parse(secret);
+    return record.binding === binding && typeof record.key === "string" ? record.key : "";
+  } catch { return ""; }
+}
+
+async function readSecret(metadata, binding) {
+  if (metadata?.credentialBinding !== binding) return "";
+  const saved = metadata.credentialStorage === "encrypted-local" ? (isFallbackUnlocked() ? unlockedFallbackSecret : "") :
+    metadata.credentialStorage === "os" ? await readOsSecret() : "";
+  return secretForBinding(saved, binding);
 }
 
 async function deleteSecret() {
@@ -334,17 +350,45 @@ async function deleteSecret() {
   fallbackUnlockExpiresAt = 0;
 }
 
-export function validateProviderEndpoint(value, { allowLocalHttp = true } = {}) {
-  const raw = String(value || "").trim();
-  if (!raw) return "";
-  let url;
-  try { url = new URL(raw); } catch { throw new Error("Enter a valid provider URL."); }
-  const loopback = ["localhost", "127.0.0.1", "::1", "[::1]"].includes(url.hostname.toLowerCase()) || url.hostname.toLowerCase().endsWith(".localhost");
-  if (url.protocol !== "https:" && !(allowLocalHttp && url.protocol === "http:" && loopback)) {
-    throw new Error("Provider URLs must use HTTPS. HTTP is allowed only for localhost endpoints.");
+function destinationBinding(provider, base) {
+  return JSON.stringify([provider, base]);
+}
+
+function environmentKey(provider, base) {
+  if (provider === "openai" && base === providerBase("openai")) return process.env.OPENAI_API_KEY?.trim();
+  if (provider === "anthropic" && base === providerBase("anthropic")) return process.env.ANTHROPIC_API_KEY?.trim();
+  if (provider === "azure-openai" && process.env.AZURE_OPENAI_ENDPOINT?.trim()) {
+    try {
+      if (base === providerBase("azure-openai", process.env.AZURE_OPENAI_ENDPOINT)) return process.env.AZURE_OPENAI_API_KEY?.trim();
+    } catch {}
   }
-  if (url.username || url.password || url.search || url.hash) throw new Error("Provider URLs cannot contain credentials, a query, or a fragment.");
-  return url.toString().replace(/\/$/, "");
+  return "";
+}
+
+function requireApprovedDestination(provider, base, input, existing) {
+  if (requiresDestinationApproval(provider, base) && existing?.approvedDestination !== destinationBinding(provider, base) &&
+      input.trustEndpoint !== true) {
+    throw new Error("Confirm that you trust this exact provider endpoint before proceeding.");
+  }
+}
+
+function publicSettings(data) {
+  const { credentialBinding, approvedDestination, ...publicData } = data;
+  if (data.provider === "local-rules") return publicData;
+  let base;
+  try { base = providerBase(data.provider, data.endpoint); } catch {
+    return { ...publicData, keyConfigured: false, keyUnlocked: false, endpointNeedsApproval: true, credentialNeedsReview: true };
+  }
+  const binding = destinationBinding(data.provider, base);
+  const stored = data.keyConfigured && credentialBinding === binding;
+  const env = Boolean(environmentKey(data.provider, base));
+  return {
+    ...publicData, keyConfigured: stored || env,
+    keyUnlocked: (stored && data.keyUnlocked) || env,
+    credentialStorage: stored ? data.credentialStorage : env ? "environment" : "none",
+    credentialNeedsReview: data.keyConfigured && !stored && !env,
+    endpointNeedsApproval: requiresDestinationApproval(data.provider, base) && approvedDestination !== binding,
+  };
 }
 
 export async function getAiSettings() {
@@ -368,15 +412,18 @@ export async function getAiSettings() {
       lastProvider: "",
     };
   }
-  const envKey = data.provider === "openai" ? process.env.OPENAI_API_KEY : data.provider === "anthropic" ? process.env.ANTHROPIC_API_KEY : data.provider === "azure-openai" ? process.env.AZURE_OPENAI_API_KEY : "";
-  return { ...data, keyConfigured: data.keyConfigured || Boolean(envKey?.trim()) };
+  return publicSettings(data);
 }
 
-export async function saveAiSettings(input) {
+export function saveAiSettings(input) {
+  return exclusiveSettings(() => persistAiSettings(input));
+}
+
+async function persistAiSettings(input) {
   const provider = String(input.provider || "local-rules");
   if (!["local-rules", "openai", "anthropic", "azure-openai", "compatible"].includes(provider)) throw new Error("Choose a supported AI provider.");
   const model = String(input.model || "").trim().slice(0, 160);
-  const endpoint = validateProviderEndpoint(input.endpoint);
+  const endpoint = provider === "local-rules" ? "" : validateProviderEndpoint(input.endpoint);
   const key = typeof input.apiKey === "string" ? input.apiKey.trim() : "";
   if (key.length > 8192 || /[\r\n]/.test(key)) throw new Error("The API key is invalid or too long.");
   if (String(input.endpoint || "").length > 2048) throw new Error("The provider URL is too long.");
@@ -386,17 +433,19 @@ export async function saveAiSettings(input) {
 
   const existing = await readMetadata();
   const localPassphrase = typeof input.localEncryptionPassphrase === "string" ? input.localEncryptionPassphrase : "";
-  const envKey = provider === "openai" ? process.env.OPENAI_API_KEY : provider === "anthropic" ? process.env.ANTHROPIC_API_KEY : provider === "azure-openai" ? process.env.AZURE_OPENAI_API_KEY : "";
-  const canReuseKey = existing?.provider === provider && existing?.keyConfigured;
-  const keyConfigured = Boolean(key) || Boolean(envKey?.trim()) || Boolean(canReuseKey);
-  if (provider !== "local-rules" && provider !== "compatible" && !keyConfigured) {
-    throw new Error("Enter an API key before saving this provider.");
+  const base = provider === "local-rules" ? "" : providerBase(provider, endpoint);
+  const binding = base ? destinationBinding(provider, base) : "";
+  if (base) requireApprovedDestination(provider, base, input, existing);
+  const envKey = base && environmentKey(provider, base);
+  const canReuseKey = Boolean(base) && !input.useWithoutKey && existing?.credentialBinding === binding && existing?.keyConfigured;
+  const keyConfigured = Boolean(key || envKey || canReuseKey);
+  if (base && !keyConfigured && (provider !== "compatible" || (existing?.keyConfigured && input.useWithoutKey !== true))) {
+    throw new Error("Enter an API key for this exact destination, or explicitly select keyless access for a compatible endpoint.");
   }
-  let credentialStorage = existing?.credentialStorage || "none";
-  if (provider === "local-rules") { await deleteSecret(); credentialStorage = "none"; }
-  else if (key) credentialStorage = await saveSecret(key, localPassphrase);
-  else if (existing?.provider && existing.provider !== provider) { await deleteSecret(); credentialStorage = envKey?.trim() ? "environment" : "none"; }
-  else if (envKey?.trim() && !existing?.keyConfigured) credentialStorage = "environment";
+  let credentialStorage = envKey ? "environment" : "none";
+  if (base && key) credentialStorage = await saveSecret(JSON.stringify({ binding, key }), localPassphrase);
+  else if (canReuseKey) credentialStorage = existing.credentialStorage;
+  else if (existing?.keyConfigured && ["os", "encrypted-local"].includes(existing.credentialStorage)) await deleteSecret();
   const settings = {
     provider, model, endpoint,
     defaultProvider: provider,
@@ -408,19 +457,20 @@ export async function saveAiSettings(input) {
     lastProvider: existing?.lastProvider || "",
     keyConfigured: provider === "local-rules" ? false : keyConfigured,
     credentialStorage: provider === "local-rules" ? "none" : credentialStorage,
+    credentialBinding: ["os", "encrypted-local"].includes(credentialStorage) ? binding : "",
+    approvedDestination: binding,
   };
   await writeMetadata(settings);
-  return {
-    provider, defaultProvider: provider, model, endpoint,
-    localFallback: settings.localFallback, maxResponseTokens: settings.maxResponseTokens,
-    requestBudget: settings.requestBudget, keyConfigured: settings.keyConfigured,
-    credentialStorage: settings.credentialStorage,
+  return publicSettings({ ...settings,
     keyUnlocked: settings.credentialStorage !== "encrypted-local" || isFallbackUnlocked(),
-    lastProvider: settings.lastProvider,
-  };
+  });
 }
 
-export async function unlockAiSettings(passphrase) {
+export function unlockAiSettings(passphrase) {
+  return exclusiveSettings(() => unlockSavedSecret(passphrase));
+}
+
+async function unlockSavedSecret(passphrase) {
   const settings = await readMetadata();
   if (settings?.credentialStorage !== "encrypted-local") {
     const error = new Error("No locally encrypted provider key needs unlocking.");
@@ -429,30 +479,46 @@ export async function unlockAiSettings(passphrase) {
   }
   try {
     const secret = await decryptEncryptedFallback(passphrase);
+    if (!settings.credentialBinding || !secretForBinding(secret, settings.credentialBinding)) {
+      const error = new Error("Re-enter the provider key and save it for the current destination.");
+      error.code = "AI_CREDENTIAL_REVIEW";
+      throw error;
+    }
     cacheUnlockedFallbackSecret(secret);
     return { ok: true, keyUnlocked: true };
   } catch (error) {
-    if (error.code === "LOCAL_PASSPHRASE_INVALID") throw error;
+    if (["LOCAL_PASSPHRASE_INVALID", "AI_CREDENTIAL_REVIEW"].includes(error.code)) throw error;
     const failure = new Error("The local encryption passphrase is incorrect or the saved credential is damaged.");
     failure.code = "LOCAL_SECRET_UNLOCK_FAILED";
     throw failure;
   }
 }
 
-export async function removeAiSettings() {
-  await deleteSecret();
-  await fs.rm(settingsPath, { force: true });
-  return getAiSettings();
+export function removeAiSettings() {
+  return exclusiveSettings(async () => {
+    const existing = await readMetadata();
+    if (["os", "encrypted-local"].includes(existing?.credentialStorage)) await deleteSecret();
+    await fs.rm(settingsPath, { force: true });
+    return getAiSettings();
+  });
 }
 
 export async function getRuntimeAiConfig() {
   const settings = await readMetadata();
   if (settings) {
-    const provider = settings.defaultProvider || "local-rules";
+    const provider = settings.provider;
     if (provider === "local-rules") return { provider, localFallback: settings.localFallback, maxResponseTokens: settings.maxResponseTokens };
+    let base;
+    try { base = providerBase(provider, settings.endpoint); } catch {
+      return { provider, destinationApproved: false, localFallback: settings.localFallback };
+    }
+    const binding = destinationBinding(provider, base);
+    const approved = !requiresDestinationApproval(provider, base) || settings.approvedDestination === binding;
     return {
       provider,
-      key: await readSecret() || (provider === "openai" ? process.env.OPENAI_API_KEY?.trim() : provider === "anthropic" ? process.env.ANTHROPIC_API_KEY?.trim() : provider === "azure-openai" ? process.env.AZURE_OPENAI_API_KEY?.trim() : ""),
+      key: approved ? (await readSecret(settings, binding)) || environmentKey(provider, base) : "",
+      destinationApproved: approved,
+      credentialRequired: settings.keyConfigured && ["os", "encrypted-local"].includes(settings.credentialStorage),
       model: settings.model,
       endpoint: validateProviderEndpoint(settings.endpoint),
       localFallback: settings.localFallback,
@@ -486,29 +552,30 @@ export async function consumeAiRequest() {
   });
 }
 
-export async function testAiProvider(input) {
+export async function testAiProvider(input, send = sendProviderRequest) {
   const provider = String(input.provider || "");
   if (!["openai", "anthropic", "azure-openai", "compatible"].includes(provider)) throw new Error("Choose a hosted provider to test.");
-  const endpoint = validateProviderEndpoint(input.endpoint);
-  const inputKey = String(input.apiKey || "").trim();
+  const base = providerBase(provider, input.endpoint);
+  const inputKey = typeof input.apiKey === "string" ? input.apiKey.trim() : "";
   if (inputKey.length > 8192 || /[\r\n]/.test(inputKey)) throw new Error("The API key is invalid or too long.");
-  if (String(input.endpoint || "").length > 2048) throw new Error("The provider URL is too long.");
-  const activeSettings = await getAiSettings();
-  const savedKey = activeSettings.provider === provider ? await readSecret() : "";
-  const key = inputKey || savedKey ||
-    (provider === "openai" ? process.env.OPENAI_API_KEY?.trim() : provider === "anthropic" ? process.env.ANTHROPIC_API_KEY?.trim() : provider === "azure-openai" ? process.env.AZURE_OPENAI_API_KEY?.trim() : "");
-  if (!key && provider !== "compatible") throw new Error("Enter an API key to test this provider.");
-  if (provider === "azure-openai" && !endpoint) throw new Error("Enter the Azure OpenAI resource endpoint.");
-  const base = provider === "openai" ? endpoint || "https://api.openai.com/v1" : provider === "anthropic" ? "https://api.anthropic.com/v1" : provider === "azure-openai" ? `${endpoint.replace(/\/$/, "")}${endpoint.replace(/\/$/, "").endsWith("/openai/v1") ? "" : "/openai/v1"}` : endpoint;
+
+  const key = await exclusiveSettings(async () => {
+    const settings = await readMetadata();
+    requireApprovedDestination(provider, base, input, settings);
+    const stored = input.useWithoutKey ? "" : await readSecret(settings, destinationBinding(provider, base));
+    const scopedKey = inputKey || stored || environmentKey(provider, base);
+    if (!scopedKey && (provider !== "compatible" || (settings?.keyConfigured && input.useWithoutKey !== true))) {
+      throw new Error("Enter an API key for this exact destination or unlock its saved credential.");
+    }
+    return scopedKey;
+  });
   const url = provider === "anthropic" ? `${base}/models?limit=1` : `${base}/models`;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 10_000);
   try {
-    const response = await fetch(url, {
+    const response = await send(url, {
       headers: provider === "anthropic"
         ? { "x-api-key": key, "anthropic-version": "2023-06-01" }
         : provider === "azure-openai" ? { "api-key": key } : key ? { authorization: `Bearer ${key}` } : {},
-      signal: controller.signal,
+      signal: AbortSignal.timeout(10_000), readBody: false,
     });
     if (!response.ok) {
       const error = new Error(response.status === 401 || response.status === 403 ? "Authentication failed. Check the API key and provider access." : `Provider returned HTTP ${response.status}.`);
@@ -517,10 +584,8 @@ export async function testAiProvider(input) {
     }
     return { ok: true, provider, message: "Connection verified. No indexed storage data or generation request was sent." };
   } catch (error) {
-    if (error.name === "AbortError") throw new Error("Connection test timed out after 10 seconds.");
-    if (error.status) throw error;
+    if (["AbortError", "TimeoutError"].includes(error.name)) throw new Error("Connection test timed out after 10 seconds.");
+    if (error.status || ["AI_DESTINATION_BLOCKED", "AI_REDIRECT_BLOCKED"].includes(error.code)) throw error;
     throw new Error("Could not reach the provider. Check the URL and network connection.");
-  } finally {
-    clearTimeout(timer);
   }
 }

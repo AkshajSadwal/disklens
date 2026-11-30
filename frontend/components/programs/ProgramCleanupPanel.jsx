@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import { API } from "../../lib/api";
+import { API, fetchLocalApi } from "../../lib/api";
 import { formatBytes } from "../../lib/formatters";
 import Icon from "../common/Icon";
 
@@ -32,7 +32,7 @@ export default function ProgramCleanupPanel({ onClose, onReviewDelete, embedded 
   useEffect(() => {
     async function loadPrograms() {
       try {
-        const response = await fetch(`${API}/api/programs`);
+        const response = await fetchLocalApi(`${API}/api/programs`);
         const data = await response.json().catch(() => null);
         if (!response.ok) throw new Error(data?.error || `HTTP ${response.status}`);
         setPrograms(data.programs || []);
@@ -71,7 +71,7 @@ export default function ProgramCleanupPanel({ onClose, onReviewDelete, embedded 
     setCandidateFilter("all");
 
     try {
-      const response = await fetch(`${API}/api/programs/candidates`, {
+      const response = await fetchLocalApi(`${API}/api/programs/candidates`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(program),

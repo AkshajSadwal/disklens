@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { API } from "../../lib/api";
+import { API, fetchLocalApi } from "../../lib/api";
 
 const LEVELS = {
   unknown: "#8f98a8",
@@ -23,7 +23,7 @@ export default function AiFileAnalysisPanel({ item, onClose }) {
     let cancelled = false;
     async function loadStatus() {
       try {
-        const response = await fetch(`${API}/api/ai/status`);
+        const response = await fetchLocalApi(`${API}/api/ai/status`);
         const payload = await response.json().catch(() => null);
         if (!response.ok) throw new Error(payload?.error || `HTTP ${response.status}`);
         if (!cancelled) setProviderStatus(payload);
@@ -40,7 +40,7 @@ export default function AiFileAnalysisPanel({ item, onClose }) {
     setError("");
     setData(null);
     try {
-      const response = await fetch(`${API}/api/ai/file/${item.id}/preview`, { method: "POST" });
+      const response = await fetchLocalApi(`${API}/api/ai/file/${item.id}/preview`, { method: "POST" });
       const payload = await response.json().catch(() => null);
       if (!response.ok) throw new Error(payload?.error || `HTTP ${response.status}`);
       setPreview(payload);
@@ -52,14 +52,14 @@ export default function AiFileAnalysisPanel({ item, onClose }) {
     }
   }
 
-  async function runAnalysis() {
+  async function runAnalysis(forceLocal = false) {
     setLoading(true);
     setError("");
     try {
-      const response = await fetch(`${API}/api/ai/file/${item.id}`, {
+      const response = await fetchLocalApi(`${API}/api/ai/file/${item.id}`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify(preview ? { previewId: preview.previewId } : {}),
+        body: JSON.stringify(preview && forceLocal !== true ? { previewId: preview.previewId } : { localOnly: true }),
       });
       const payload = await response.json().catch(() => null);
       if (!response.ok) throw new Error(payload?.error || `HTTP ${response.status}`);
@@ -136,18 +136,21 @@ export default function AiFileAnalysisPanel({ item, onClose }) {
           <div style={{ color: "#c7cdd6" }}>
             <p style={{ color: "#9aa5b5", fontSize: 13, lineHeight: 1.55 }}>Analysis is started only when you choose it. Hosted analysis receives minimized metadata, never the full path, file name, file contents, or hash.</p>
             {providerStatus?.configured ? (
-              <button onClick={preview ? runAnalysis : preparePreview} style={{ background: "#4c83ef", color: "#fff", border: 0, borderRadius: 8, padding: "10px 14px", cursor: "pointer" }}>
-                {preview ? `Send preview to ${preview.provider}` : "Preview hosted input"}
-              </button>
+              <div>
+                {!preview && <button onClick={preparePreview} disabled={previewLoading || loading} style={{ background: "#4c83ef", color: "#fff", border: 0, borderRadius: 8, padding: "10px 14px", cursor: "pointer" }}>Preview hosted input</button>}
+                <button onClick={() => runAnalysis(true)} disabled={previewLoading || loading}>Run local rules</button>
+              </div>
             ) : (
               <button onClick={runAnalysis} style={{ background: "#4c83ef", color: "#fff", border: 0, borderRadius: 8, padding: "10px 14px", cursor: "pointer" }}>Run local rule-based analysis</button>
             )}
             {preview && <div style={{ border: "1px solid #343b47", borderRadius: 10, padding: 12, marginTop: 14 }}>
               <strong>Review before sending · {preview.provider} · {preview.model}</strong>
+              <p>{preview.destination}</p>
               <p style={{ color: "#9aa5b5", fontSize: 12 }}>{preview.inputBytes.toLocaleString()} input bytes · about {preview.estimatedInputTokens.toLocaleString()} tokens · up to {preview.maxResponseTokens} response tokens. Token count is approximate.</p>
-              <pre style={{ maxHeight: 260, overflow: "auto", whiteSpace: "pre-wrap", overflowWrap: "anywhere", color: "#bcc6d5", background: "#0d1015", padding: 10, fontSize: 10 }}>{JSON.stringify(preview.requestBody, null, 2)}</pre>
-              <small style={{ color: "#788291" }}>Preview expires in 5 minutes. No provider request has been sent yet.</small>
-              <div><button onClick={runAnalysis} style={{ display: "block", marginTop: 10, background: "#4c83ef", color: "#fff", border: 0, borderRadius: 8, padding: "10px 14px", cursor: "pointer" }}>Send this preview</button></div>
+              <pre style={{ maxHeight: 260, overflow: "auto", whiteSpace: "pre-wrap", overflowWrap: "anywhere", color: "#bcc6d5", background: "#0d1015", padding: 10, fontSize: 10 }}>{JSON.stringify(preview.requestBody)}</pre>
+              <small style={{ color: "#788291" }}>Preview expires in 5 minutes. Review the metadata for sensitive details. Analysis cannot establish that a file is safe to delete.</small>
+              <div><button onClick={runAnalysis} disabled={loading} style={{ marginTop: 10, background: "#4c83ef", color: "#fff", border: 0, borderRadius: 8, padding: "10px 14px", cursor: "pointer" }}>Send this preview</button>
+                <button onClick={() => setPreview(null)} disabled={loading}>Cancel preview</button></div>
             </div>}
           </div>
         )}

@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import { API } from "../lib/api";
+import { API, fetchLocalApi } from "../lib/api";
 import Icon from "./common/Icon";
 import Detail from "./Detail";
 import DeleteDialog from "./files/DeleteDialog";
@@ -10,6 +10,7 @@ import CleanupRecommendationsPanel from "./programs/CleanupRecommendationsPanel"
 import AiStoragePanel from "./ai/AiStoragePanel";
 import AISettingsPanel from "./settings/AISettingsPanel";
 import UpdateCheckPanel from "./settings/UpdateCheckPanel";
+import LocalDataPanel from "./settings/LocalDataPanel";
 import Sidebar from "./common/Sidebar";
 import HomeDashboard from "./HomeDashboard";
 import StorageExplorerView from "./StorageExplorerView";
@@ -51,7 +52,7 @@ export default function DiskLensApp() {
     async function loadOverview() {
       // Drive-capacity discovery can be slower on Windows. Keep it independent
       // from the indexed overview so the dashboard can render immediately.
-      fetch(`${API}/api/drives`, { signal })
+      fetchLocalApi(`${API}/api/drives`, { signal })
         .then(async (response) => {
           if (!response.ok) throw new Error(`HTTP ${response.status}`);
           return response.json();
@@ -61,8 +62,8 @@ export default function DiskLensApp() {
 
       try {
         const [rootsResponse, largestResponse] = await Promise.all([
-          fetch(`${API}/api/roots`, { signal }),
-          fetch(`${API}/api/items?page=1&limit=7&sort=size&order=desc`, { signal }).catch(() => null),
+          fetchLocalApi(`${API}/api/roots`, { signal }),
+          fetchLocalApi(`${API}/api/items?page=1&limit=7&sort=size&order=desc`, { signal }).catch(() => null),
         ]);
         if (signal.aborted) return;
         if (!rootsResponse.ok) throw new Error(`HTTP ${rootsResponse.status}`);
@@ -94,7 +95,7 @@ export default function DiskLensApp() {
     async function pollScan() {
       try {
         const responses = await Promise.all(scanRoots.map(async (root) => {
-          const response = await fetch(`${API}/api/scans/status?root=${encodeURIComponent(root)}`);
+          const response = await fetchLocalApi(`${API}/api/scans/status?root=${encodeURIComponent(root)}`);
           const data = await response.json().catch(() => null);
           if (!response.ok) throw new Error(data?.error || `Scan status request failed (${response.status}).`);
           return { root, scan: data?.scan || null };
@@ -172,7 +173,7 @@ export default function DiskLensApp() {
   async function pickScanLocation() {
     setScanError("");
     try {
-      const response = await fetch(`${API}/api/scans/pick`, { method: "POST" });
+      const response = await fetchLocalApi(`${API}/api/scans/pick`, { method: "POST" });
       const data = await response.json().catch(() => null);
       if (!response.ok) throw new Error(data?.error || `Could not open folder picker (${response.status}).`);
       if (data?.cancelled || !data?.root) return null;
@@ -207,7 +208,7 @@ export default function DiskLensApp() {
       completedRoots: 0,
     });
     try {
-      const response = await fetch(`${API}/api/scans/run`, {
+      const response = await fetchLocalApi(`${API}/api/scans/run`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ roots: requestedRoots, addNewRoot: true }),
@@ -230,7 +231,7 @@ export default function DiskLensApp() {
     setScanStatus((previous) => previous ? { ...previous, status: "cancelling" } : previous);
     setScanError("");
     try {
-      const response = await fetch(`${API}/api/scans/cancel`, {
+      const response = await fetchLocalApi(`${API}/api/scans/cancel`, {
         method: "POST", headers: { "content-type": "application/json" },
         body: JSON.stringify({ roots: targetRoots }),
       });
@@ -260,7 +261,7 @@ export default function DiskLensApp() {
       if (cancelled) return [];
       activeFolderRequests += 1;
       try {
-        const response = await fetch(`${API}/api/folders?path=${encodeURIComponent(pathValue)}`, {
+        const response = await fetchLocalApi(`${API}/api/folders?path=${encodeURIComponent(pathValue)}`, {
           signal: controller.signal,
         });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
@@ -318,7 +319,7 @@ export default function DiskLensApp() {
   async function openContainingFolder() {
     if (!selectedItem) return;
     try {
-      const response = await fetch(`${API}/api/items/${selectedItem.id}/open-folder`, { method: "POST" });
+      const response = await fetchLocalApi(`${API}/api/items/${selectedItem.id}/open-folder`, { method: "POST" });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
     } catch (err) { setError(err.message); }
   }
@@ -326,7 +327,7 @@ export default function DiskLensApp() {
   async function openInExplorer(item = selectedItem) {
     if (!item) return;
     try {
-      const response = await fetch(`${API}/api/items/${item.id}/open`, { method: "POST" });
+      const response = await fetchLocalApi(`${API}/api/items/${item.id}/open`, { method: "POST" });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
     } catch (err) { setError(err.message); }
   }
@@ -336,7 +337,7 @@ export default function DiskLensApp() {
     setDetailsLoading(true);
     setSelectedItem(null);
     try {
-      const response = await fetch(`${API}/api/items/${item.id}`);
+      const response = await fetchLocalApi(`${API}/api/items/${item.id}`);
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       setSelectedItem(await response.json());
     } catch (err) {
@@ -517,6 +518,11 @@ export default function DiskLensApp() {
             <div className="dl-page-head"><div><div className="dl-eyebrow">PREFERENCES</div><h1>Settings</h1><p>Manage optional AI access and local cost controls.</p></div></div>
             <AISettingsPanel />
             <UpdateCheckPanel />
+            <LocalDataPanel onCleared={() => {
+              setRoots([]); setDrives([]); setLargestItems([]); setCurrentPath(""); setFolderItems([]);
+              setBackStack([]); setForwardStack([]); setSelectedItem(null); setSunburstData(null);
+              setScanStatus(null); setLastRefreshedScanId(null); setRefreshTick((value) => value + 1);
+            }} />
           </div>
         )}
       </main>
